@@ -2297,13 +2297,17 @@ async function renderRecords(refetch=true){
     const reviewed=r.approved_by_name?escHtml(r.approved_by_name):"—";
     const own=String(r.user_id)===me;
     const canAct=!own&&(r.status==="submitted"||r.status==="under_review");
+    const canReopen=!own&&r.status==="approved";
+    const canEdit=canSeePay()&&!own;
     const name=escHtml(r.employee||"—");
     const open=!!_recOpen[r.id];
     const actions=`<div class="rec-actions">
       <button class="btn btn-outline" onclick="toggleRecDetail(${r.id})">${open?"Hide":"Review"}</button>
+      ${canEdit?`<button class="btn btn-outline" style="color:var(--teal);border-color:var(--teal)" onclick="openTcEdit(${r.id})" title="Change hours or lines, even after approval">&#9998; Edit</button>`:""}
       ${canAct?`<button class="btn btn-outline" style="color:#10b981;border-color:#10b98155" onclick="openReview('approve',${r.id})">Approve</button>
       <button class="btn btn-outline" style="color:#6366f1;border-color:#6366f155" onclick="openReview('return',${r.id})">Return</button>
       <button class="btn btn-outline" style="color:#ef4444;border-color:#ef444455" onclick="openReview('reject',${r.id})">Decline</button>`:""}
+      ${canReopen?`<button class="btn btn-outline" style="color:#6366f1;border-color:#6366f155" onclick="openReview('return',${r.id})" title="Send it back so the employee can fix it and resubmit">Reopen</button>`:""}
     </div>`;
     const just=_recJustReviewed[r.id];
     let row=`<tr${just?' style="background:'+(STATUS_META[r.status]||{color:'#94a3b8'}).color+'14"':''}>
@@ -2361,6 +2365,84 @@ function recDetailHTML(r,showPay){
     });
   }
   return html+`</div>`;
+}
+
+// ── EDIT A TIMECARD (Admin/HR): change lines even after it's approved ─────
+// The card keeps its status; the reason is saved to the review history and audit log.
+let _tce={id:null,lines:[]};
+function openTcEdit(tsId){
+  const r=(_recCache||[]).find(x=>String(x.id)===String(tsId));if(!r)return;
+  const pi=PERIODS.indexOf(r.period);
+  _tce={id:r.id,pi,status:r.status,lines:[...(r.entries||[])].filter(e=>pfl(e.hours)>0||e.client_id)
+    .sort((a,b)=>a.day_index-b.day_index||a.row_index-b.row_index)
+    .map(e=>({id:e.id,day:parseInt(e.day_index)||0,client_id:e.client_id?String(e.client_id):"",deliverable:e.deliverable||"",
+      billing_type:e.billing_type||(String(e.billable)==="0"?"nonbillable":"billable"),hours:pfl(e.hours),project:e.project_name||""}))};
+  let m=document.getElementById("tce-modal");
+  if(!m){
+    m=document.createElement("div");m.id="tce-modal";m.className="rv-overlay";
+    m.innerHTML=`<div class="rv-card" style="max-width:860px;width:96%;max-height:92vh;overflow-y:auto">
+      <h3 style="margin:0">Edit Timecard</h3>
+      <div id="tce-info" style="font-size:.8rem;color:var(--mid);margin:.25rem 0 .75rem"></div>
+      <div id="tce-lines"></div>
+      <button class="btn btn-outline" style="font-size:.78rem;margin:.5rem 0 .9rem" onclick="tceAdd()">+ Add line</button>
+      <label style="display:block;font-size:.78rem;font-weight:600;color:var(--dark)">Why are you changing it? <span style="font-weight:400;color:var(--mid)">(required, saved to the review history)</span></label>
+      <textarea id="tce-reason" style="width:100%;box-sizing:border-box;min-height:60px;margin-top:.3rem" placeholder="e.g. Hours on Nov 12 were entered on the wrong client"></textarea>
+      <div id="tce-err" class="rv-err"></div>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:.5rem;margin-top:.6rem;flex-wrap:wrap">
+        <div id="tce-total" style="font-size:.85rem;color:var(--dark);font-weight:600"></div>
+        <div style="display:flex;gap:.5rem"><button class="btn btn-outline" onclick="closeTcEdit()">Cancel</button>
+        <button class="btn btn-primary" id="tce-save" onclick="saveTcEdit()">Save Changes</button></div>
+      </div></div>`;
+    m.addEventListener("click",e=>{if(e.target===m)closeTcEdit();});
+    document.body.appendChild(m);
+  }
+  document.getElementById("tce-info").textContent=`${r.employee||""} · ${r.period||""} · now ${(STATUS_META[r.status]||{label:r.status}).label}${r.status==="approved"?" (stays approved after your changes)":""}`;
+  document.getElementById("tce-reason").value="";
+  document.getElementById("tce-err").textContent="";
+  document.getElementById("tce-save").disabled=false;
+  if(!_tce.lines.length)tceAdd(true);
+  tceRender();
+  m.style.display="flex";
+}
+function closeTcEdit(){const m=document.getElementById("tce-modal");if(m)m.style.display="none";}
+function tceAdd(quiet){_tce.lines.push({id:0,day:0,client_id:"",deliverable:"",billing_type:BT_DEFAULT||"billable",hours:0,project:""});if(!quiet)tceRender();}
+function tceDel(i){_tce.lines.splice(i,1);tceRender();}
+function tceSet(i,k,v){_tce.lines[i][k]=k==="hours"?pfl(v):(k==="day"?parseInt(v)||0:v);if(k==="hours")tceTotal();}
+function tceTotal(){const t=_tce.lines.reduce((s,l)=>s+pfl(l.hours),0);const el=document.getElementById("tce-total");if(el)el.textContent=`Total: ${t.toFixed(2)} hrs`;}
+function tceRender(){
+  const days=[...Array(14)].map((_,d)=>{const lbl=_tce.pi>=0?DAYS[d%7].slice(0,3)+" "+pdate(_tce.pi,d).toLocaleDateString("en-US",{month:"short",day:"numeric"}):"Day "+(d+1);return [d,lbl];});
+  const cl=(CLIENTS||[]).slice().sort((a,b)=>String(a.name).localeCompare(String(b.name)));
+  const inp="font-size:.78rem;padding:.3rem .4rem;border:1px solid var(--border);border-radius:6px;background:var(--bg);color:var(--dark);box-sizing:border-box";
+  document.getElementById("tce-lines").innerHTML=`<table class="rec-lines" style="width:100%"><thead><tr><th>Day</th><th>Company</th><th>Deliverable</th><th>Type</th><th style="width:70px">Hrs</th><th></th></tr></thead><tbody>${
+    _tce.lines.map((l,i)=>{
+      const cOpts=`<option value="">— None —</option>`+cl.map(c=>`<option value="${escHtml(String(c.id))}"${String(c.id)===String(l.client_id)?" selected":""}>${escHtml(c.name)}</option>`).join("")
+        +(l.client_id&&!cl.some(c=>String(c.id)===String(l.client_id))?`<option value="${escHtml(l.client_id)}" selected>Current client</option>`:"");
+      return `<tr>
+        <td><select style="${inp}" onchange="tceSet(${i},'day',this.value)">${days.map(([d,lbl])=>`<option value="${d}"${d===l.day?" selected":""}>${lbl}</option>`).join("")}</select></td>
+        <td><select style="${inp};max-width:170px" onchange="tceSet(${i},'client_id',this.value)">${cOpts}</select>${l.project?`<div style="font-size:.68rem;color:var(--mid)">${escHtml(l.project)}</div>`:""}</td>
+        <td><input style="${inp};width:100%" value="${escHtml(l.deliverable)}" oninput="tceSet(${i},'deliverable',this.value)"></td>
+        <td><select style="${inp}" onchange="tceSet(${i},'billing_type',this.value)">${BILLING_TYPES.map(b=>`<option value="${b.key}"${b.key===l.billing_type?" selected":""}>${escHtml(b.label)}</option>`).join("")}</select></td>
+        <td><input type="number" min="0" max="24" step="0.25" style="${inp};width:64px" value="${l.hours||""}" oninput="tceSet(${i},'hours',this.value)"></td>
+        <td><button class="btn btn-outline" style="font-size:.7rem;padding:.15rem .45rem;color:#ef4444;border-color:#ef444455" title="Remove this line" onclick="tceDel(${i})">&#10005;</button></td>
+      </tr>`;}).join("")}</tbody></table>`;
+  tceTotal();
+}
+async function saveTcEdit(){
+  const reason=document.getElementById("tce-reason").value.trim();
+  const err=document.getElementById("tce-err");err.textContent="";
+  if(!reason){err.textContent="Please say why you're changing it.";return;}
+  const bad=_tce.lines.find(l=>pfl(l.hours)>24);
+  if(bad){err.textContent="A line can't be more than 24 hours.";return;}
+  const b=document.getElementById("tce-save");b.disabled=true;
+  try{
+    const r=await fetch(`${API_BASE}?action=admin_edit_timesheet`,{method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({timesheet_id:_tce.id,reason,entries:_tce.lines.map(l=>({id:l.id||0,day:l.day,client_id:l.client_id||"",deliverable:l.deliverable,billing_type:l.billing_type,hours:pfl(l.hours)}))})}).then(x=>x.json());
+    if(!r.success){err.textContent=r.error||"That didn't save. Please try again.";b.disabled=false;return;}
+    closeTcEdit();
+    _recOpen[_tce.id]=true;
+    showToast(`Timecard updated: ${pfl(r.total_hours).toFixed(2)} hrs.`);
+    await renderRecords(true);
+  }catch(e){err.textContent="Network error — please try again.";b.disabled=false;}
 }
 
 // Review modal (Approve / Return / Decline)

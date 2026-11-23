@@ -166,7 +166,7 @@ $ROLE_RULES = [
     'hr_override'=>['admin','hr'], 'flag_discrepancy'=>['admin','hr','manager'], 'set_delegate'=>['admin','hr','manager'],
     'proxy_webhook'=>['admin','hr'], 'schema_report'=>['admin'], 'ext_link_location'=>['admin','hr'], 'ext_rename_client'=>['admin','hr'],
     'load_client_banks'=>['admin','hr'], 'set_client_hours'=>['admin','hr'],
-    'send_setup_link'=>['admin','hr'], 'test_email'=>['admin','hr'], 'merge_users'=>['admin'], 'add_client_hours'=>['admin','hr'], 'delete_ticket'=>['admin','hr','manager'], 'approve_hours'=>['admin','hr'], 'client_purchases'=>['admin','hr'], 'delete_client_purchase'=>['admin'], 'update_project'=>['admin','hr','manager'],
+    'send_setup_link'=>['admin','hr'], 'test_email'=>['admin','hr'], 'merge_users'=>['admin'], 'add_client_hours'=>['admin','hr'], 'delete_ticket'=>['admin','hr','manager'], 'approve_hours'=>['admin','hr'], 'client_purchases'=>['admin','hr'], 'delete_client_purchase'=>['admin'], 'update_project'=>['admin','hr','manager'], 'admin_edit_timesheet'=>['admin','hr'],
 ];
 // Removed: one-time setup helpers that let anyone create admins or change PINs
 if (in_array($action, ['create_test_admin', 'set_pin', 'verify_pin'], true)) {
@@ -1413,10 +1413,10 @@ if ($method === 'GET') {
         $payload = [
             'event'          => 'timecard_submitted',
             'employee_name'  => 'Test Employee',
-            'employee_email' => 'Leighann.lovely@genhead.com',
+            'employee_email' => $AUTH['email'] ?? '',   // test emails go to whoever pressed Test
             'employee_id'    => 'etest',
             'manager_name'   => 'Test Manager',
-            'manager_email'  => 'Leighann.lovely@genhead.com',
+            'manager_email'  => $AUTH['email'] ?? '',
             'period'         => 'Oct 7 – Oct 20, 2026',
             'hours'          => '40.00',
             'submitted_at'   => date('c'),
@@ -1441,10 +1441,10 @@ if ($method === 'GET') {
             'event'          => 'timecard_decision',
             'decision'       => $decision,
             'employee_name'  => 'Test Employee',
-            'employee_email' => 'Leighann.lovely@genhead.com',
+            'employee_email' => $AUTH['email'] ?? '',   // test emails go to whoever pressed Test
             'employee_id'    => 'etest',
             'manager_name'   => 'Test Manager',
-            'manager_email'  => 'Leighann.lovely@genhead.com',
+            'manager_email'  => $AUTH['email'] ?? '',
             'period'         => 'Oct 7 – Oct 20, 2026',
             'hours'          => '40.00',
             'note'           => 'Test decision note',
@@ -3489,6 +3489,92 @@ if ($method === 'POST') {
             ]);
         }
         echo json_encode(['success' => true]);
+        exit;
+    }
+
+    // ── EDIT A TIMECARD (Admin/HR), even after it's submitted or approved ──
+    // Changes the lines in place and keeps the status, so an approved card stays approved.
+    // Every edit needs a reason and is recorded in the audit log and the card's review history.
+    if ($action === 'admin_edit_timesheet') {
+        $tsId   = (int)($body['timesheet_id'] ?? 0);
+        $reason = trim((string)($body['reason'] ?? ''));
+        $lines  = $body['entries'] ?? null;
+        $q = $db->prepare("SELECT * FROM timesheets WHERE id = ?"); $q->execute([$tsId]);
+        $ts = $q->fetch();
+        if (!$ts) { echo json_encode(['success'=>false,'error'=>'Timesheet not found']); exit; }
+        $owner = (int)$ts['user_id'];
+        $self  = $owner === (int)$AUTH['id'];
+        if (!($self ? $AUTH['role'] === 'admin' : canReview($AUTH, $owner))) {
+            http_response_code(403); echo json_encode(['success'=>false,'error'=>"You can't edit this timecard."]); exit;
+        }
+        if ($reason === '') { echo json_encode(['success'=>false,'error'=>'Please say why you are changing it.']); exit; }
+        if (!is_array($lines)) { echo json_encode(['success'=>false,'error'=>'No lines sent']); exit; }
+        if (count($lines) > 300) { echo json_encode(['success'=>false,'error'=>'Too many lines']); exit; }
+        ensureEntryColumns($db);
+        $clientName = $db->prepare("SELECT name FROM clients WHERE id = ?");
+        $clean = [];
+        foreach ($lines as $l) {
+            $h   = round((float)($l['hours'] ?? 0), 2);
+            $day = (int)($l['day'] ?? -1);
+            if ($h <= 0) continue;
+            if ($h > 24) { echo json_encode(['success'=>false,'error'=>"A line can't be more than 24 hours."]); exit; }
+            if ($day < 0 || $day > 13) { echo json_encode(['success'=>false,'error'=>'Every line needs a day in this pay period.']); exit; }
+            $bt = (string)($l['billing_type'] ?? 'billable');
+            if (!in_array($bt, ['billable','nonbillable','marketing','growth'], true)) $bt = 'billable';
+            $cid = (int)($l['client_id'] ?? 0) ?: null; $label = null;
+            if ($cid) {
+                $clientName->execute([$cid]); $label = $clientName->fetchColumn();
+                if ($label === false) { echo json_encode(['success'=>false,'error'=>'Unknown client on a line.']); exit; }
+            }
+            $clean[] = ['id'=>(int)($l['id'] ?? 0), 'day'=>$day, 'hours'=>$h, 'bt'=>$bt, 'cid'=>$cid, 'label'=>$label,
+                        'deliverable'=>mb_substr(trim((string)($l['deliverable'] ?? '')), 0, 2000)];
+        }
+        $lock = tsLock($db, $owner, $ts['period']);
+        $oldRows = []; $total = 0; $pay = 0;
+        $db->beginTransaction();
+        try {
+            $old = $db->prepare("SELECT * FROM timesheet_entries WHERE timesheet_id = ?"); $old->execute([$tsId]);
+            foreach ($old->fetchAll() as $r) $oldRows[(int)$r['id']] = $r;
+            $sheetRate = (float)$ts['pay_rate'];
+            if ($sheetRate <= 0) { $ur = $db->prepare("SELECT rate FROM users WHERE id = ?"); $ur->execute([$owner]); $sheetRate = (float)$ur->fetchColumn(); }
+            $keep = []; $rowIdx = [];
+            $upd = $db->prepare("UPDATE timesheet_entries SET day_index=?, hours=?, billing_type=?, billable=?, client_id=?, client_label=?, deliverable=?, row_index=? WHERE id=? AND timesheet_id=?");
+            $ins = $db->prepare("INSERT INTO timesheet_entries (timesheet_id, client_id, client_label, deliverable, hours, pay_rate, billable, billing_type, day_index, row_index, source) VALUES (?,?,?,?,?,?,?,?,?,?,'manual')");
+            foreach ($clean as $c) {
+                $ri = $rowIdx[$c['day']] = ($rowIdx[$c['day']] ?? -1) + 1;
+                $billable = in_array($c['bt'], ['billable','growth'], true) ? 1 : 0;
+                if ($c['id'] && isset($oldRows[$c['id']])) {
+                    // Existing line: keeps its project, task and tracker links
+                    $upd->execute([$c['day'], $c['hours'], $c['bt'], $billable, $c['cid'], $c['label'], $c['deliverable'], $ri, $c['id'], $tsId]);
+                    $keep[$c['id']] = 1;
+                    $lr = (float)$oldRows[$c['id']]['pay_rate'] ?: $sheetRate;
+                } else {
+                    $ins->execute([$tsId, $c['cid'], $c['label'], $c['deliverable'], $c['hours'], $sheetRate ?: null, $billable, $c['bt'], $c['day'], $ri]);
+                    $lr = $sheetRate;
+                }
+                $total += $c['hours']; $pay += $c['hours'] * $lr;
+            }
+            $del = $db->prepare("DELETE FROM timesheet_entries WHERE id = ? AND timesheet_id = ?");
+            foreach (array_keys($oldRows) as $oid) if (!isset($keep[$oid])) $del->execute([$oid, $tsId]);
+            $db->prepare("UPDATE timesheets SET total_hours = ?, total_pay = ?, updated_at = NOW() WHERE id = ?")->execute([round($total, 2), round($pay, 2), $tsId]);
+            $db->commit();
+        } catch (Exception $e) {
+            $db->rollBack(); tsUnlock($db, $lock);
+            error_log('admin_edit_timesheet: ' . $e->getMessage());
+            echo json_encode(['success'=>false,'error'=>'Could not save the changes.']); exit;
+        }
+        tsUnlock($db, $lock);
+        $oldTotal = 0; $oldSum = [];
+        foreach ($oldRows as $r) { $oldTotal += (float)$r['hours']; $oldSum[] = ['day'=>(int)$r['day_index'], 'client'=>$r['client_label'], 'hours'=>(float)$r['hours'], 'type'=>$r['billing_type'], 'deliverable'=>$r['deliverable']]; }
+        $newSum = array_map(function($c) { return ['day'=>$c['day'], 'client'=>$c['label'], 'hours'=>$c['hours'], 'type'=>$c['bt'], 'deliverable'=>$c['deliverable']]; }, $clean);
+        $by = $AUTH['name'] ?? ucfirst($AUTH['role']);
+        logAudit($tsId, (int)$AUTH['id'], 'edited_by_' . $AUTH['role'],
+            ['status'=>$ts['status'], 'total_hours'=>round($oldTotal, 2), 'lines'=>$oldSum],
+            ['status'=>$ts['status'], 'total_hours'=>round($total, 2), 'lines'=>$newSum, 'reason'=>$reason, 'by'=>$by]);
+        $note = sprintf('Edited by %s: %s (%.2f to %.2f hrs)', $by, $reason, $oldTotal, $total);
+        try { $db->prepare("INSERT INTO timesheet_comments (timesheet_id,user_id,type,comment) VALUES (?,?,'edit',?)")->execute([$tsId, (int)$AUTH['id'], $note]); }
+        catch (Exception $e) { try { $db->prepare("INSERT INTO timesheet_comments (timesheet_id,user_id,type,comment) VALUES (?,?,'approval',?)")->execute([$tsId, (int)$AUTH['id'], $note]); } catch (Exception $e2) {} }
+        echo json_encode(['success'=>true, 'total_hours'=>round($total, 2), 'status'=>$ts['status']]);
         exit;
     }
 
