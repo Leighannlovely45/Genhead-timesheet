@@ -145,14 +145,28 @@ function stripPay(&$rows) {
 $method = $_SERVER['REQUEST_METHOD'];
 $action = isset($_GET['action']) ? $_GET['action'] : '';
 
+// Passwords travel in the request body, never in the web address (addresses end up in server logs).
+// The page POSTs these as JSON; we hand the fields to the same handlers the GET versions used.
+if (in_array($action, ['verify_password', 'set_password', 'add_manager', 'update_employee'], true)) {
+    if ($method === 'POST') {
+        $pwIn = json_decode(file_get_contents('php://input'), true) ?: [];
+        foreach ($pwIn as $k => $v) if ($k !== 'action' && is_scalar($v)) $_GET[$k] = (string)$v;
+        $method = 'GET';
+    } elseif (isset($_GET['pw']) || isset($_GET['old'])) {
+        http_response_code(400);
+        echo json_encode(['success' => false, 'error' => 'Please refresh the page and try again.']); exit;
+    }
+}
+
 // ─────────────────────────────────────────
 // ACCESS RULES
 // ─────────────────────────────────────────
 // Open without signing in: sign-in/reset flows, the login name list, the Chrome
 // extension, the client hours portal & hours-bank admin, and secret-protected GHL hooks.
 $PUBLIC_ACTIONS = ['gensuite_payment','submit_ticket','client_tickets','client_reply','gensuite_ticket_status','client_ticket_file','verify_password','set_password','check_password_set','forgot_pin','reset_pin','load','ext_login',
-                   'upsert_time','client_hours','get_client_by_location',
-                   'load_clients','ghl_add','fire_webhook'];
+                   'client_hours','get_client_by_location','ghl_add'];
+// load_clients now needs a signed-in team member: it lists every client's GenSuite location ID,
+// and that ID is what opens a client's portal.
 $ROLE_RULES = [
     'load_report_v2'=>['admin','hr'], 'load_report'=>['admin','hr'], 'export_payroll'=>['admin','hr'],
     'export_clients'=>['admin','hr'], 'export_audit'=>['admin','hr'], 'load_audit'=>['admin','hr'],
@@ -168,8 +182,13 @@ $ROLE_RULES = [
     'load_client_banks'=>['admin','hr'], 'set_client_hours'=>['admin','hr'],
     'send_setup_link'=>['admin','hr'], 'test_email'=>['admin','hr'], 'merge_users'=>['admin'], 'add_client_hours'=>['admin','hr'], 'delete_ticket'=>['admin','hr','manager'], 'approve_hours'=>['admin','hr'], 'client_purchases'=>['admin','hr'], 'delete_client_purchase'=>['admin'], 'update_project'=>['admin','hr','manager'], 'admin_edit_timesheet'=>['admin','hr'],
 ];
-// Removed: one-time setup helpers that let anyone create admins or change PINs
-if (in_array($action, ['create_test_admin', 'set_pin', 'verify_pin'], true)) {
+// Projects: only Admin, HR and Managers create, archive, delete or change them (matches the page)
+$ROLE_RULES += ['add_project'=>['admin','hr','manager'], 'archive_project'=>['admin','hr','manager'],
+                'delete_project'=>['admin','hr','manager'], 'set_project_members'=>['admin','hr','manager'],
+                'set_project_est_hours'=>['admin','hr','manager']];
+// Removed: one-time setup helpers that let anyone create admins or change PINs,
+// the v1 tracker endpoint (the tracker uses ext_track with a sign-in), and the open test-webhook relay
+if (in_array($action, ['create_test_admin', 'set_pin', 'verify_pin', 'upsert_time', 'fire_webhook'], true)) {
     http_response_code(410); echo json_encode(['success' => false, 'error' => 'This action has been removed.']); exit;
 }
 $AUTH = null;
@@ -1104,7 +1123,7 @@ if ($action === 'ext_login') {
                         ORDER BY FIELD(role,'admin','hr','manager','employee'), id");
     $st->execute([$email]);
     $rows = $st->fetchAll();
-    if (!$rows) { usleep(400000); echo json_encode(['success'=>false,'error'=>'No active account with that email.']); exit; }
+    if (!$rows) { usleep(400000); echo json_encode(['success'=>false,'error'=>'That email or password is not right.']); exit; }
     foreach ($rows as $u) {
         if (empty($u['password_set']) || empty($u['password_hash'])) continue;
         if (password_verify($pw, $u['password_hash'])) {
@@ -1114,7 +1133,7 @@ if ($action === 'ext_login') {
     }
     usleep(400000);
     $anySet = array_filter($rows, function($u){ return !empty($u['password_set']); });
-    echo json_encode(['success'=>false,'error'=> $anySet ? 'Wrong password.' : 'Set your password in the timesheet portal first, then sign in here.']);
+    echo json_encode(['success'=>false,'error'=> $anySet ? 'That email or password is not right.' : 'Set your password in the timesheet portal first, then sign in here.']);
     exit;
 }
 
@@ -2172,39 +2191,6 @@ if ($method === 'GET' && $action === 'forgot_pin') {
     exit;
 }
 
-// ── INTERNAL: fire a raw POST to any webhook URL (for GHL mapping reference setup) ──
-if ($method === 'GET' && $action === 'fire_webhook') {
-    $secret = $_GET['secret'] ?? '';
-    if ($secret !== 'genhead2026ghl') { echo json_encode(['success' => false, 'error' => 'Unauthorized']); exit; }
-    $url  = trim($_GET['url'] ?? '');
-    if (!$url) { echo json_encode(['success' => false, 'error' => 'url required']); exit; }
-    $payload = [
-        'event'          => 'password_reset',
-        'action'         => 'password_reset',
-        'employee_name'  => 'Test Employee',
-        'employee_email' => 'test@example.com',
-        'employee_id'    => 'e1',
-        'role'           => 'employee',
-        'reset_url'      => 'https://stagging.timesheet.genhead.com/timesheet/?reset_token=abc123&uid=1',
-        'expires_in'     => '1 hour',
-        'timestamp'      => date('c'),
-    ];
-    $ch = curl_init($url);
-    curl_setopt_array($ch, [
-        CURLOPT_POST          => true,
-        CURLOPT_POSTFIELDS    => json_encode($payload),
-        CURLOPT_HTTPHEADER    => ['Content-Type: application/json'],
-        CURLOPT_RETURNTRANSFER=> true,
-        CURLOPT_TIMEOUT       => 15,
-    ]);
-    $resp     = curl_exec($ch);
-    $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    $err      = curl_error($ch);
-    curl_close($ch);
-    echo json_encode(['success' => $httpCode >= 200 && $httpCode < 300, 'http_code' => $httpCode, 'response' => $resp, 'curl_error' => $err]);
-    exit;
-}
-
 if ($method === 'GET' && in_array($action, ['add_project','archive_project','delete_project','set_project_members','set_project_est_hours','log_task_time','add_task','update_task','add_task_comment','toggle_task_follower','delete_task'])) {
     $body = applyAuthIds(normalizeUserIds($_GET), $action);
     $db = getDB();
@@ -2275,6 +2261,7 @@ if ($method === 'GET' && in_array($action, ['add_project','archive_project','del
     if ($action === 'update_task') {
         $id       = (int)($body['id'] ?? 0);
         if (!$id) { echo json_encode(['success'=>false,'error'=>'id required']); exit; }
+        if (!canTouchTask($db, $AUTH, $id, 'update')) { http_response_code(403); echo json_encode(['success'=>false,'error'=>"You're not on this task's project."]); exit; }
         $stageMap = ['backlog'=>'Backlog','todo'=>'To Do','inprogress'=>'In Progress','inreview'=>'In Review','done'=>'Done'];
         $fields=[]; $params=[];
         if (isset($body['stage']) && array_key_exists($body['stage'],$stageMap)) {
@@ -2476,6 +2463,7 @@ if ($method === 'GET' && in_array($action, ['add_project','archive_project','del
     if ($action === 'delete_task') {
         $taskId = (int)($body['task_id'] ?? 0);
         if (!$taskId) { echo json_encode(['success'=>false,'error'=>'task_id required']); exit; }
+        if (!canTouchTask($db, $AUTH, $taskId, 'delete')) { http_response_code(403); echo json_encode(['success'=>false,'error'=>'Only Managers, HR, Admin or the person who created it can delete this task.']); exit; }
         $db->prepare("DELETE FROM task_comments WHERE task_id=?")->execute([$taskId]);
         $db->prepare("DELETE FROM tasks WHERE id=?")->execute([$taskId]);
         echo json_encode(['success'=>true]);
@@ -2758,6 +2746,7 @@ if ($method === 'POST') {
     // ── UPDATE TASK (stage move, reassign, edit) ──────────────────────────────
     if ($action === 'update_task') {
         $id        = (int)($body['id']         ?? 0);
+        if ($id && !canTouchTask($db, $AUTH, $id, 'update')) { http_response_code(403); echo json_encode(['success'=>false,'error'=>"You're not on this task's project."]); exit; }
         $actorId   = (int)($body['actor_id']   ?? 0);
         $actorName = trim($body['actor_name']  ?? 'System');
         if (!$id) { echo json_encode(['success'=>false,'error'=>'id required']); exit; }
@@ -2839,96 +2828,6 @@ if ($method === 'POST') {
         exit;
     }
 
-    // ── UPSERT TIME FROM CHROME EXTENSION ──────────────────────────────────
-    if ($action === 'upsert_time') {
-        $email      = trim($body['email']       ?? '');
-        $locationId = trim($body['location_id'] ?? '');
-        $clientName = trim($body['client_name'] ?? '');
-        $seconds    = (int)($body['seconds']    ?? 0);
-        $date       = trim($body['date']        ?? date('Y-m-d'));
-
-        if (!$email || !$locationId || $seconds <= 0) {
-            echo json_encode(['success'=>false,'error'=>'email, location_id and seconds required']); exit;
-        }
-
-        $hours = round($seconds / 3600, 4);
-
-        // Find employee
-        $stmt = $db->prepare("SELECT id FROM users WHERE email = ? AND status = 'active' LIMIT 1");
-        $stmt->execute([$email]);
-        $user = $stmt->fetch();
-        if (!$user) { echo json_encode(['success'=>false,'error'=>'Employee not found: '.$email]); exit; }
-        $userId = $user['id'];
-
-        // Find or create client
-        $client = null;
-        $stmt = $db->prepare("SELECT id, name FROM clients WHERE location_id = ? AND active = 1 LIMIT 1");
-        $stmt->execute([$locationId]);
-        $client = $stmt->fetch();
-        if (!$client) {
-            $stmt = $db->prepare("SELECT id, name FROM clients WHERE ghl_contact_id = ? AND active = 1 LIMIT 1");
-            $stmt->execute([$locationId]);
-            $client = $stmt->fetch();
-        }
-        if (!$client && $clientName) {
-            $db->prepare("INSERT INTO clients (ghl_contact_id, name, type, billable, active) VALUES (?, ?, 'ghl_instance', 1, 1)")
-               ->execute([$locationId, $clientName]);
-            $clientId = $db->lastInsertId();
-            $client = ['id'=>$clientId, 'name'=>$clientName];
-        }
-        $clientId   = $client ? $client['id']   : null;
-        $clientName = $client ? $client['name'] : $clientName;
-
-        // Determine pay period
-        $pStarts = payPeriodStarts();
-        $checkDt = new DateTime($date);
-        $period = 'Unknown'; $pidx = 0; $pStart = $date; $pEnd = $date;
-        foreach ($pStarts as $i => $ps) {
-            $sDt = new DateTime(sprintf('%04d-%02d-%02d', $ps[0], $ps[1], $ps[2]));
-            $eDt = clone $sDt; $eDt->modify('+13 days');
-            if ($checkDt >= $sDt && $checkDt <= $eDt) {
-                $period = $sDt->format('M d').' - '.$eDt->format('M d');
-                $pidx = $i; $pStart = $sDt->format('Y-m-d'); $pEnd = $eDt->format('Y-m-d');
-                break;
-            }
-        }
-
-        // Get or create timesheet
-        tsLock($db, $userId, $period);   // released when the request ends
-        $stmt = $db->prepare("SELECT id FROM timesheets WHERE user_id = ? AND period = ? LIMIT 1");
-        $stmt->execute([$userId, $period]);
-        $ts = $stmt->fetch();
-        if (!$ts) {
-            $db->prepare("INSERT INTO timesheets (user_id, period, period_index, period_start, period_end, status, total_hours, total_pay) VALUES (?,?,?,?,?,'draft',?,0)")
-               ->execute([$userId, $period, $pidx, $pStart, $pEnd, $hours]);
-            $tsId = $db->lastInsertId();
-        } else {
-            $tsId = $ts['id'];
-        }
-
-        // Day index within period
-        $dayIndex = (int)(new DateTime($pStart))->diff(new DateTime($date))->days;
-        if ($dayIndex < 0 || $dayIndex > 13) $dayIndex = 0;
-
-        // Upsert entry — overwrite hours with cumulative total from extension
-        $stmt = $db->prepare("SELECT id FROM timesheet_entries WHERE timesheet_id = ? AND client_id = ? AND day_index = ? AND source = 'extension' LIMIT 1");
-        $stmt->execute([$tsId, $clientId, $dayIndex]);
-        $existing = $stmt->fetch();
-        if ($existing) {
-            $db->prepare("UPDATE timesheet_entries SET hours = ?, updated_at = NOW() WHERE id = ?")
-               ->execute([round($hours, 4), $existing['id']]);
-        } else {
-            $db->prepare("INSERT INTO timesheet_entries (timesheet_id, client_id, deliverable, hours, pay_rate, billable, day_index, row_index, source) VALUES (?,?,'',?,0,1,?,0,'extension')")
-               ->execute([$tsId, $clientId, round($hours, 4), $dayIndex]);
-        }
-
-        // Update timesheet total
-        $db->prepare("UPDATE timesheets SET total_hours = (SELECT SUM(hours) FROM timesheet_entries WHERE timesheet_id = ?) WHERE id = ?")
-           ->execute([$tsId, $tsId]);
-
-        echo json_encode(['success'=>true, 'client'=>$clientName, 'hours'=>round($hours,4), 'tsId'=>$tsId]);
-        exit;
-    }
 
     // ── VERIFY MANAGER PASSWORD ─────────────────────────────────────────────
     if ($action === 'verify_password') {
@@ -2980,7 +2879,7 @@ if ($method === 'POST') {
     if ($action === 'ghl_add') {
         $secret = isset($_GET['secret']) ? $_GET['secret'] : '';
         $storedSecret = getSetting('webhook_secret');
-        if ($storedSecret && $secret !== $storedSecret) {
+        if (!$storedSecret || !hash_equals((string)$storedSecret, (string)$secret)) {   // no secret saved = closed
             http_response_code(401);
             echo json_encode(['success' => false, 'error' => 'Unauthorized']);
             exit;
@@ -3857,6 +3756,24 @@ function applyAuthIds($body, $action) {
     }
     if ($action === 'set_delegate') $body['manager_id'] = (string)$u['id'];
     return $body;
+}
+
+// Who may change a task: Admin/HR/Managers always; others only tasks they're assigned to,
+// created, or that sit on a project they're on. Deleting: managers and up, or whoever created it.
+function canTouchTask($db, $auth, $taskId, $mode) {
+    if (!$auth) return false;
+    if (in_array($auth['role'] ?? '', ['admin','hr','manager'], true)) return true;
+    $q = $db->prepare("SELECT project_id, assigned_to, created_by FROM tasks WHERE id = ?"); $q->execute([(int)$taskId]);
+    $t = $q->fetch(); if (!$t) return false;
+    $me = (int)$auth['id'];
+    if ((int)$t['created_by'] === $me) return true;
+    if ($mode === 'delete') return false;
+    if ((int)$t['assigned_to'] === $me) return true;
+    try {
+        $m = $db->prepare("SELECT 1 FROM project_members WHERE project_id = ? AND user_id = ? LIMIT 1");
+        $m->execute([(int)$t['project_id'], $me]);
+        return (bool)$m->fetchColumn();
+    } catch (Exception $e) { return false; }
 }
 
 // Project team members (many people per project)

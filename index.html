@@ -969,7 +969,7 @@ function lfSubmit(){
       if(pw.length<6){errEl.textContent="Password must be at least 6 characters.";return;}
       if(pw!==pwConf){errEl.textContent="Passwords don't match — try again.";document.getElementById("lf-password-confirm").value="";return;}
       submitBtn.disabled=true;
-      fetch(`api.php?action=set_password&id=${encodeURIComponent(uid)}&pw=${encodeURIComponent(pw)}&old=${encodeURIComponent((document.getElementById("lf-proof")||{}).value||"")}`)
+      pwPost('set_password',{id:uid,pw,old:(document.getElementById("lf-proof")||{}).value||""})
         .then(r=>{if(!r.ok)throw new Error('HTTP '+r.status);return r.json();})
         .then(r=>{
           submitBtn.disabled=false;
@@ -978,7 +978,7 @@ function lfSubmit(){
         }).catch(e=>{submitBtn.disabled=false;errEl.textContent="Error: "+(e.message||"try again");});
     } else {
       submitBtn.disabled=true;
-      fetch(`api.php?action=verify_password&id=${encodeURIComponent(uid)}&pw=${encodeURIComponent(pw)}`)
+      pwPost('verify_password',{id:uid,pw})
         .then(r=>{if(!r.ok)throw new Error('HTTP '+r.status);return r.json();})
         .then(r=>{
           submitBtn.disabled=false;
@@ -1016,7 +1016,7 @@ function lfSubmit(){
       if(pw.length<6){errEl.textContent="Password must be at least 6 characters.";return;}
       if(pw!==pwConf){errEl.textContent="Passwords don't match — try again.";document.getElementById("lf-password-confirm").value="";return;}
       submitBtn.disabled=true;
-      fetch(`api.php?action=set_password&id=${encodeURIComponent(uid)}&pw=${encodeURIComponent(pw)}&old=${encodeURIComponent((document.getElementById("lf-proof")||{}).value||"")}`)
+      pwPost('set_password',{id:uid,pw,old:(document.getElementById("lf-proof")||{}).value||""})
         .then(r=>{if(!r.ok)throw new Error('HTTP '+r.status);return r.json();})
         .then(r=>{
           submitBtn.disabled=false;
@@ -1027,7 +1027,7 @@ function lfSubmit(){
     } else {
       // Normal login — submit password; server tells us if setup is needed
       submitBtn.disabled=true;
-      fetch(`api.php?action=verify_password&id=${encodeURIComponent(uid)}&pw=${encodeURIComponent(pw)}`)
+      pwPost('verify_password',{id:uid,pw})
         .then(r=>{if(!r.ok)throw new Error('HTTP '+r.status);return r.json();})
         .then(r=>{
           submitBtn.disabled=false;
@@ -1131,7 +1131,9 @@ function doLogin(u){
   badge.className="badge-role"+(u.role==="manager"?" mgr":u.role==="hr"?" hr":u.role==="admin"?" admin":"");
   const sel=document.getElementById("period-sel");
   sel.innerHTML=PERIODS.map((p,i)=>`<option value="${i}">${p}</option>`).join("");
-  pidx=currentPeriodIndex();sel.value=pidx;show("s-app");renderApp();
+  pidx=currentPeriodIndex();sel.value=pidx;show("s-app");
+  if(!(CLIENTS||[]).length)loadClientsList().then(()=>renderApp());
+  renderApp();
 }
 
 function logout(){
@@ -1169,6 +1171,14 @@ async function loadTeam(){
   if(!data.me&&AUTH_TOKEN)setAuth(null); // token expired or invalid
   return data;
 }
+// Passwords go in the request body, never in the address (addresses land in server logs)
+function pwPost(action,fields){
+  return fetch(`api.php?action=${action}`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(fields)});
+}
+// The client list needs a sign-in: load it once we have one
+function loadClientsList(){
+  return fetch(API_BASE+"?action=load_clients").then(r=>r.json()).then(d=>{if(d.success&&d.clients)CLIENTS=d.clients;}).catch(()=>{});
+}
 // After a successful sign-in / password setup / reset
 async function onAuthSuccess(r,u){
   if(r&&r.token)setAuth(r.token);
@@ -1193,10 +1203,8 @@ async function onAuthSuccess(r,u){
   // of the form, so any selection the user has already made is preserved.
   buildLoginForm();
 
-  // Load clients for company dropdown (background, non-blocking)
-  fetch(API_BASE+"?action=load_clients").then(r=>r.json()).then(d=>{
-    if(d.success&&d.clients) CLIENTS=d.clients;
-  }).catch(()=>{});
+  // Clients load once signed in (the list needs a sign-in); see doLogin
+  if(AUTH_TOKEN) loadClientsList();
 
   // No-op: autocomplete input no longer needs a rebuild when EMPS loads.
   // EMPS array is queried live on each keystroke, so there's nothing to refresh.
@@ -2164,7 +2172,7 @@ function renderDash(){
       <div class="ghl-body">
         <p style="font-size:.8rem;color:var(--mid);margin:0 0 .85rem">This secret validates incoming GHL webhooks. It must match the <code>?secret=</code> param in your GHL workflow URL.</p>
         <div class="ghl-field">
-          <input id="set-secret" type="text" class="ghl-input" placeholder="genhead2026ghl">
+          <input id="set-secret" type="text" class="ghl-input" placeholder="Enter a long secret only GenSuite knows">
         </div>
         <div style="margin-top:.85rem">
           <button class="btn btn-primary" onclick="saveSettingsSecret()">Save Secret</button>
@@ -4239,7 +4247,7 @@ function _pmTaskCard(t,s){
     <div class="pm-card-footer">
       <button class="pm-move-btn" onclick="event.stopPropagation();_pmMoveModal(${t.id},'${s.key}')">→ Move</button>
       ${s.key!=='done'?`<button class="pm-move-btn" style="flex:none;padding:.25rem .55rem;font-weight:700" onclick="event.stopPropagation();_pmCompleteTask(${t.id})" title="Mark done">✓</button>`:''}
-      <button class="pm-move-btn" style="flex:none;padding:.25rem .55rem;color:#ef4444;border-color:rgba(239,68,68,.3)" onclick="event.stopPropagation();_pmDeleteTask(${t.id})" title="Delete task">🗑</button>
+      ${(pmIsTeamEditor()||String(t.created_by)===String(myDbId()))?`<button class="pm-move-btn" style="flex:none;padding:.25rem .55rem;color:#ef4444;border-color:rgba(239,68,68,.3)" onclick="event.stopPropagation();_pmDeleteTask(${t.id})" title="Delete task">🗑</button>`:''}
     </div>
   </div>`;
 }
@@ -5360,7 +5368,8 @@ async function saveMember(){
   if(!name){alert("Name is required.");return;}
   if(pw&&pw.length<6){alert("Password must be at least 6 characters.");return;}
   // Use GET (WAF blocks POST); 'pw' instead of 'password' to avoid WAF keyword filter
-  const apiGet=p=>fetch(API_BASE+'?'+new URLSearchParams(p)).then(x=>x.json());
+  // POST so a password never goes in the address
+  const apiGet=p=>{const {action,...rest}=p;return fetch(`${API_BASE}?action=${action}`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(rest)}).then(x=>x.json());};
   try{
     let r;
     if(id){

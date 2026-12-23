@@ -93,6 +93,9 @@ jobs:
           rsync -avz -e "ssh -i ~/.ssh/id_rsa -p ${CPANEL_PORT:-22}" \
             api.php schema.php index.html hours-admin.html client-hours-portal.html \
             "$CPANEL_USER@$CPANEL_HOST:$PROD_DEPLOY_PATH/"
+          # Retired files that must not stay on the server (named one by one; nothing else is deleted)
+          ssh -i ~/.ssh/id_rsa -p ${CPANEL_PORT:-22} "$CPANEL_USER@$CPANEL_HOST" \
+            "rm -f '$PROD_DEPLOY_PATH/client_hours_api_block.php'"
 
       - name: Smoke test live
         env:
@@ -107,6 +110,19 @@ jobs:
           code=$(curl -s -o ts.json -w '%{http_code}' "$U/api.php?action=load_timesheets")
           echo "load_timesheets without sign-in → HTTP $code"
           [ "$code" = "401" ] || { echo "::error::Timesheets readable without sign-in"; exit 1; }
+          # Security checks: these must stay closed
+          code=$(curl -s -o /dev/null -w '%{http_code}' "$U/api.php?action=load_clients")
+          echo "load_clients without sign-in → HTTP $code"; [ "$code" = "401" ] || { echo "::error::Client list (with location IDs) readable without sign-in"; exit 1; }
+          for a in upsert_time fire_webhook; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' "$U/api.php?action=$a")
+            echo "$a → HTTP $code"; [ "$code" = "410" ] || { echo "::error::$a should be removed"; exit 1; }
+          done
+          code=$(curl -s -o /dev/null -w '%{http_code}' "$U/api.php?action=verify_password&id=e0&pw=x")
+          echo "password in the address → HTTP $code"; [ "$code" = "400" ] || { echo "::error::Passwords accepted in the address"; exit 1; }
+          code=$(curl -s -o /dev/null -w '%{http_code}' "$U/api.php?action=archive_project&project_id=0")
+          echo "archive_project without sign-in → HTTP $code"; [ "$code" = "401" ] || { echo "::error::Project changes open without sign-in"; exit 1; }
+          code=$(curl -s -o /dev/null -w '%{http_code}' "$U/client_hours_api_block.php")
+          echo "leftover code file → HTTP $code"; [ "$code" = "404" ] || { echo "::error::Leftover code file is still served"; exit 1; }
           code=$(curl -s -o /dev/null -w '%{http_code}' "$U/")
           echo "page → HTTP $code"; [ "$code" = "200" ]
           echo "Live is up and protected."
