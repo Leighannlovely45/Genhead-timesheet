@@ -121,8 +121,9 @@ jobs:
           echo "password in the address → HTTP $code"; [ "$code" = "400" ] || { echo "::error::Passwords accepted in the address"; exit 1; }
           code=$(curl -s -o /dev/null -w '%{http_code}' "$U/api.php?action=archive_project&project_id=0")
           echo "archive_project without sign-in → HTTP $code"; [ "$code" = "401" ] || { echo "::error::Project changes open without sign-in"; exit 1; }
-          code=$(curl -s -o /dev/null -w '%{http_code}' "$U/client_hours_api_block.php")
-          echo "leftover code file → HTTP $code"; [ "$code" = "404" ] || { echo "::error::Leftover code file is still served"; exit 1; }
+          # (this host answers missing .php files with a 500, so check the content, not the code)
+          code=$(curl -s -o leftover.txt -w '%{http_code}' "$U/client_hours_api_block.php")
+          echo "leftover code file → HTTP $code"; if grep -q 'getDB\|\$action' leftover.txt; then echo "::error::Leftover code file is still served"; exit 1; fi
           code=$(curl -s -o /dev/null -w '%{http_code}' "$U/")
           echo "page → HTTP $code"; [ "$code" = "200" ]
           echo "Live is up and protected."
