@@ -2119,6 +2119,17 @@ function renderDash(){
           <p style="font-size:.72rem;color:var(--mid);margin-top:.3rem">The link has a secret key. Keep it in GenSuite only.</p>
         </div>
         <div class="ghl-field" style="margin-top:1.25rem;border-top:1px solid var(--border);padding-top:1.1rem">
+          <label style="font-weight:600">Client portal codes</label>
+          <p style="font-size:.8rem;color:var(--mid);margin:.25rem 0 .55rem">Each client's support portal link carries a code, so their GenSuite location ID alone can't open it.
+            <b>1.</b> In each client's sub-account, go to <b>Settings → Custom Values</b> and add one named <b>Genhead Portal Key</b> with the client's code below.
+            <b>2.</b> In your agency <b>Settings → Custom Menu Links</b>, change the support portal link to:
+            <code style="user-select:all">https://timesheet.genhead.com/client-hours-portal.html?location={{location.id}}&amp;key={{custom_values.genhead_portal_key}}</code>
+            <b>3.</b> When "Last opened without the code" is empty for every client, turn on <b>Require the code</b>.</p>
+          <div id="pc-rows" style="font-size:.8rem;color:var(--mid)">Loading…</div>
+          <label style="display:flex;align-items:center;gap:.5rem;margin-top:.6rem;font-size:.82rem;color:var(--dark);cursor:pointer">
+            <input type="checkbox" id="pc-required" onchange="pcSetRequired(this.checked)"> Require the code (links without it stop working)</label>
+        </div>
+        <div class="ghl-field" style="margin-top:1.25rem;border-top:1px solid var(--border);padding-top:1.1rem">
           <label style="font-weight:600">Buy hours online</label>
           <p style="font-size:.8rem;color:var(--mid);margin:.25rem 0 .55rem">Packs clients can buy right away from their portal. Paste each pack's GenSuite checkout link (a funnel/order form page). The portal adds <code>?location_id=…&amp;email=…&amp;name=…</code> to the link so GenSuite knows which client is paying. Packs without a link don't show.</p>
           <div id="pack-rows"></div>
@@ -2231,7 +2242,7 @@ function switchTab(tab){
   if(tab==="clients") renderClients();
   if(tab==="projects") renderProjects();
   if(tab==="settings") renderSettings();
-  if(tab==="ghl"){renderSettings();packLoad();} // populate API key/secret fields + hour packs in GHL tab
+  if(tab==="ghl"){renderSettings();packLoad();pcLoad();} // populate API key/secret fields + hour packs + portal codes in GHL tab
 }
 
 // ── APPROVAL DELEGATION ──────────────────────────────────────────────────
@@ -3520,6 +3531,38 @@ async function approveHours(id){
   await loadTickets(); if(_pm.view==="tickets")renderTickets(); openTicket(id);
 }
 function fmtTs(ts){const d=new Date(String(ts||"").replace(" ","T"));return isNaN(d)?"":d.toLocaleString("en-US",{month:"short",day:"numeric",hour:"numeric",minute:"2-digit"});}
+// ── Client portal codes (one per client, used in the GenSuite menu link) ──
+let _pc=[];
+async function pcLoad(){
+  const el=document.getElementById("pc-rows");if(!el)return;
+  try{
+    const r=await fetch(`${API_BASE}?action=portal_codes`).then(x=>x.json());
+    if(!r.success){el.textContent=r.error||"Couldn't load the codes.";return;}
+    _pc=r.clients||[];
+    document.getElementById("pc-required").checked=!!r.required;
+    if(!_pc.length){el.textContent="No clients have a GenSuite location ID yet.";return;}
+    const left=_pc.filter(c=>c.active&&c.last_without_code).length;
+    el.innerHTML=`<table class="rec-lines" style="width:100%"><thead><tr><th>Client</th><th>Portal code</th><th>Last opened without the code</th><th></th></tr></thead><tbody>${
+      _pc.map((c,i)=>`<tr${c.active?"":' style="opacity:.55"'}><td>${escHtml(c.name)}${c.active?"":" (inactive)"}</td>
+        <td><code style="user-select:all">${escHtml(c.code)}</code></td>
+        <td>${c.last_without_code?`<span style="color:#d97706">${escHtml(new Date(c.last_without_code.replace(" ","T")).toLocaleString("en-US",{month:"short",day:"numeric",hour:"numeric",minute:"2-digit"}))}</span>`:'<span style="color:#10b981">—</span>'}</td>
+        <td><button class="btn btn-outline" style="font-size:.72rem;padding:.15rem .5rem" onclick="pcCopy(${i})">Copy</button></td></tr>`).join("")
+    }</tbody></table><div style="margin-top:.4rem">${left?`${left} active client${left===1?" is":"s are"} still opening the portal without the code.`:"Every active client is using the code (or hasn't opened the portal since this started)."}</div>`;
+    const emb=Object.entries(r.embedded_by||{});
+    el.insertAdjacentHTML("beforeend",`<div style="margin-top:.8rem"><b style="color:var(--dark)">Sites outside GenSuite that embedded the timesheet</b><br>${emb.length
+      ?emb.map(([h,v])=>`<code>${escHtml(h)}</code> · ${v.count}× · last ${escHtml(v.last)}${v.page?` · ${escHtml(v.page)}`:""}`).join("<br>")
+      :"None so far. Once this stays empty for a few days of normal use, embedding can be limited to GenSuite."}</div>`);
+  }catch(e){el.textContent="Couldn't load the codes.";}
+}
+function pcCopy(i){const c=_pc[i];if(!c)return;navigator.clipboard.writeText(c.code).then(()=>showToast(`Copied ${c.name}'s code`)).catch(()=>prompt("Copy this code:",c.code));}
+async function pcSetRequired(on){
+  const left=_pc.filter(c=>c.active&&c.last_without_code).length;
+  if(on&&left&&!confirm(`${left} active client${left===1?" has":"s have"} opened the portal without the code recently. Their old links will stop working. Turn it on anyway?`)){document.getElementById("pc-required").checked=false;return;}
+  const r=await api({action:"update_settings",portal_key_required:on?"1":"0"}).catch(()=>null);
+  if(r&&r.success)showToast(on?"Portal now requires the code.":"Portal code no longer required.");
+  else{showToast("That didn't save.");document.getElementById("pc-required").checked=!on;}
+}
+
 // ── Buy hours online (packs + payment link) ──
 let _packs=null;
 async function packLoad(){

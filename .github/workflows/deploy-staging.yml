@@ -43,4 +43,5 @@ jobs:
             --exclude='db.php' \
             --exclude='chrome-extension/' \
             --exclude='ticket_uploads/' \
+            --exclude='deploy/' \
             ./ "${CPANEL_USER}@${CPANEL_HOST}:${CPANEL_DEPLOY_PATH}/"

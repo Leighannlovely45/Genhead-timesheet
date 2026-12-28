@@ -1,10 +1,14 @@
 <?php
 header("Content-Type: application/json");
-header("Access-Control-Allow-Origin: *");
-header("Access-Control-Allow-Methods: GET, POST, OPTIONS");
-header("Access-Control-Allow-Headers: Content-Type, X-TS-Auth");
-header("X-Frame-Options: ALLOWALL");
-header("Content-Security-Policy: frame-ancestors *");
+// No cross-site calls: the pages call this from the same site, and the Chrome extension is allowed by its own permissions
+$origin = (string)($_SERVER['HTTP_ORIGIN'] ?? '');
+if (strpos($origin, 'chrome-extension://') === 0) {
+    header("Access-Control-Allow-Origin: " . $origin);
+    header("Vary: Origin");
+    header("Access-Control-Allow-Methods: GET, POST, OPTIONS");
+    header("Access-Control-Allow-Headers: Content-Type, X-TS-Auth");
+}
+header("X-Content-Type-Options: nosniff");
 if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') { http_response_code(200); exit; }
 
 require_once __DIR__ . '/db.php';
@@ -180,7 +184,7 @@ $ROLE_RULES = [
     'hr_override'=>['admin','hr'], 'flag_discrepancy'=>['admin','hr','manager'], 'set_delegate'=>['admin','hr','manager'],
     'proxy_webhook'=>['admin','hr'], 'schema_report'=>['admin'], 'ext_link_location'=>['admin','hr'], 'ext_rename_client'=>['admin','hr'],
     'load_client_banks'=>['admin','hr'], 'set_client_hours'=>['admin','hr'],
-    'send_setup_link'=>['admin','hr'], 'test_email'=>['admin','hr'], 'merge_users'=>['admin'], 'add_client_hours'=>['admin','hr'], 'delete_ticket'=>['admin','hr','manager'], 'approve_hours'=>['admin','hr'], 'client_purchases'=>['admin','hr'], 'delete_client_purchase'=>['admin'], 'update_project'=>['admin','hr','manager'], 'admin_edit_timesheet'=>['admin','hr'],
+    'send_setup_link'=>['admin','hr'], 'test_email'=>['admin','hr'], 'merge_users'=>['admin'], 'add_client_hours'=>['admin','hr'], 'delete_ticket'=>['admin','hr','manager'], 'approve_hours'=>['admin','hr'], 'client_purchases'=>['admin','hr'], 'delete_client_purchase'=>['admin'], 'update_project'=>['admin','hr','manager'], 'admin_edit_timesheet'=>['admin','hr'], 'schema_report'=>['admin'],
 ];
 // Projects: only Admin, HR and Managers create, archive, delete or change them (matches the page)
 $ROLE_RULES += ['add_project'=>['admin','hr','manager'], 'archive_project'=>['admin','hr','manager'],
@@ -191,11 +195,72 @@ $ROLE_RULES += ['add_project'=>['admin','hr','manager'], 'archive_project'=>['ad
 if (in_array($action, ['create_test_admin', 'set_pin', 'verify_pin', 'upsert_time', 'fire_webhook'], true)) {
     http_response_code(410); echo json_encode(['success' => false, 'error' => 'This action has been removed.']); exit;
 }
+// Browsers report here when a page is embedded by a site outside the GenSuite list (step 1 of limiting embedding)
+if ($action === 'csp_report') {
+    $raw = file_get_contents('php://input', false, null, 0, 8192);
+    $j = json_decode((string)$raw, true) ?: [];
+    $r = $j['csp-report'] ?? ($j[0]['body'] ?? []);
+    $by = (string)($r['blocked-uri'] ?? $r['blockedURL'] ?? '');
+    $page = (string)($r['document-uri'] ?? $r['documentURL'] ?? '');
+    $host = strtolower((string)parse_url($by, PHP_URL_HOST));
+    if ($host === '' && preg_match('#^https?://#', $by) === 0) $host = substr(preg_replace('/[^a-z0-9.:-]/i', '', $by), 0, 80);
+    if ($host !== '') {
+        $rows = json_decode((string)getSetting('embed_reports', '{}'), true) ?: [];
+        $k = substr($host, 0, 100);
+        if (isset($rows[$k]) || count($rows) < 100) {
+            $rows[$k] = ['count' => (int)($rows[$k]['count'] ?? 0) + 1, 'last' => date('Y-m-d H:i:s'),
+                         'page' => substr((string)parse_url($page, PHP_URL_PATH), 0, 80)];
+            setSetting('embed_reports', json_encode($rows));
+        }
+    }
+    http_response_code(204); exit;
+}
 $AUTH = null;
 if ($action !== '' && !in_array($action, $PUBLIC_ACTIONS, true)) {
     $AUTH = isset($ROLE_RULES[$action]) ? requireRole($ROLE_RULES[$action]) : requireAuth();
 } else {
     $AUTH = authUser();
+}
+
+// ── CLIENT PORTAL CODE ────────────────────────────────────────────────
+// A portal link carries the client's location ID plus a code made from it with a secret only this
+// server knows (GenSuite fills it in from a Custom Value). The ID alone can't open the portal once
+// "portal_key_required" is on. Signed-in team members (Hours Bank, etc.) never need the code.
+function portalSecret() {
+    $s = (string)getSetting('portal_secret', '');
+    if (strlen($s) < 32) { $s = bin2hex(random_bytes(32)); setSetting('portal_secret', $s); }
+    return $s;
+}
+function portalKey($loc) { return substr(hash_hmac('sha256', 'portal|' . trim((string)$loc), portalSecret()), 0, 24); }
+$PORTAL_ACTIONS = ['client_hours','get_client_by_location','client_tickets','client_reply','client_ticket_file','submit_ticket'];
+if (in_array($action, $PORTAL_ACTIONS, true) && !$AUTH) {
+    $pin  = array_merge($_GET, json_decode(file_get_contents('php://input'), true) ?: []);
+    $ploc = trim((string)($pin['location_id'] ?? ''));
+    $pkey = trim((string)($pin['key'] ?? ''));
+    if ($ploc !== '' && !hash_equals(portalKey($ploc), $pkey)) {
+        if ((string)getSetting('portal_key_required', '0') === '1') {
+            http_response_code(403);
+            echo json_encode(['success'=>false,'error'=>'This support link is out of date. Please ask Genhead for your updated link.','portal_code'=>false]); exit;
+        }
+        // Not required yet: remember which clients still open the portal without the code
+        $seen = json_decode((string)getSetting('portal_unkeyed', '{}'), true) ?: [];
+        if (empty($seen[$ploc]) || strtotime($seen[$ploc]) < time() - 3600) {
+            $seen[$ploc] = date('Y-m-d H:i:s');
+            if (count($seen) <= 500) setSetting('portal_unkeyed', json_encode($seen));
+        }
+    }
+}
+// Admin: each client's portal code, and who still opens the portal without it
+if ($action === 'portal_codes') {
+    if (!in_array($AUTH['role'] ?? '', ['admin','hr'], true)) { http_response_code(403); echo json_encode(['success'=>false,'error'=>'Admin or HR only']); exit; }
+    $seen = json_decode((string)getSetting('portal_unkeyed', '{}'), true) ?: [];
+    $rows = [];
+    foreach (getDB()->query("SELECT id, name, location_id, active FROM clients WHERE location_id IS NOT NULL AND location_id <> '' ORDER BY name")->fetchAll() as $c) {
+        $rows[] = ['id'=>(int)$c['id'], 'name'=>$c['name'], 'active'=>(int)$c['active'], 'code'=>portalKey($c['location_id']),
+                   'last_without_code'=>$seen[$c['location_id']] ?? null];
+    }
+    $emb = json_decode((string)getSetting('embed_reports', '{}'), true) ?: [];
+    echo json_encode(['success'=>true, 'required'=>(string)getSetting('portal_key_required', '0') === '1', 'clients'=>$rows, 'embedded_by'=>$emb]); exit;
 }
 
 // Who am I (used to stay signed in across refreshes)
@@ -289,7 +354,7 @@ function ticketEmail($t, $kind, $text = '') {
     $to = trim((string)($t['contact_email'] ?? ''));
     if (!filter_var($to, FILTER_VALIDATE_EMAIL)) return false;
     $no = ticketNo($t['id']); $first = trim(explode(' ', (string)($t['contact_name'] ?? ''))[0]) ?: 'there';
-    $portal = ($t['location_id'] ?? '') !== '' ? appBaseUrl() . 'client-hours-portal.html?location=' . rawurlencode($t['location_id']) . '&tab=requests' : '';
+    $portal = ($t['location_id'] ?? '') !== '' ? appBaseUrl() . 'client-hours-portal.html?location=' . rawurlencode($t['location_id']) . '&key=' . portalKey($t['location_id']) . '&tab=requests' : '';
     $h = function($v) { return htmlspecialchars((string)$v, ENT_QUOTES, 'UTF-8'); };
     global $TICKET_STATUSES;
     if ($kind === 'received') {
@@ -1330,11 +1395,7 @@ if ($method === 'GET') {
         $row = $stmt->fetch();
         if (!$row) { echo json_encode(['success' => false, 'error' => 'User not found']); exit; }
         if (!$row['password_set']) { echo json_encode(['success' => false, 'needs_setup' => true, 'verify' => setupProof($row)]); exit; }
-        if (!empty($row['password_hash'])) {
-            $valid = password_verify($password, $row['password_hash']);
-        } else {
-            $valid = isset($row['password']) && $row['password'] !== '' && hash_equals((string)$row['password'], (string)$password);
-        }
+        $valid = !empty($row['password_hash']) && password_verify($password, $row['password_hash']);
         if (!$valid) { usleep(400000); echo json_encode(['success' => false]); exit; }
         echo json_encode(['success' => true, 'name' => $row['name'], 'role' => $row['role'], 'token' => issueToken($row['id']), 'user' => publicUser($row)]);
         exit;
@@ -1404,8 +1465,8 @@ if ($method === 'GET') {
         // Prove it's really them: their old PIN, or the old shared Manager/HR password
         $proof = setupProof($u);
         $given = (string)($body['old'] ?? ($_GET['old'] ?? ''));
-        if ($proof === 'pin' && !hash_equals((string)$u['pin'], $given)) { usleep(400000); echo json_encode(['success' => false, 'error' => 'That PIN doesn\'t match the one on file.']); exit; }
-        if ($proof === 'role_password' && !hash_equals((string)getSetting($u['role'].'_password'), $given)) { usleep(400000); echo json_encode(['success' => false, 'error' => 'That doesn\'t match the current '.ucfirst($u['role']).' password.']); exit; }
+        if ($proof === 'pin' && !pinMatches($u, $given)) { usleep(400000); echo json_encode(['success' => false, 'error' => 'That PIN doesn\'t match the one on file.']); exit; }
+        if ($proof === 'role_password' && !rolePasswordMatches($u['role'], $given)) { usleep(400000); echo json_encode(['success' => false, 'error' => 'That doesn\'t match the current '.ucfirst($u['role']).' password.']); exit; }
         if ($proof === 'email') { echo json_encode(['success' => false, 'verify' => 'email', 'error' => 'For security, create your password from the link we email you.']); exit; }
         $hash = password_hash($password, PASSWORD_DEFAULT);
         $db->prepare("UPDATE users SET password_hash = ?, password_set = 1 WHERE id = ?")->execute([$hash, $id]);
@@ -1581,6 +1642,12 @@ if ($method === 'GET') {
         if ($projectId)  { $sql .= " AND t.project_id = ?";  $params[] = $projectId; }
         if ($assignedTo) { $sql .= " AND t.assigned_to = ?"; $params[] = $assignedTo; }
         if ($stage)      { $sql .= " AND t.stage = ?";       $params[] = $stage; }
+        // Employees see tasks on their projects, plus anything assigned to them or that they created
+        if (!in_array($AUTH['role'] ?? '', ['admin','hr','manager'], true)) {
+            ensureProjectMembers($db);
+            $sql .= " AND (t.assigned_to = ? OR t.created_by = ? OR t.project_id IN (SELECT pm.project_id FROM project_members pm WHERE pm.user_id = ?))";
+            array_push($params, $viewer, $viewer, $viewer);
+        }
         $sql .= " ORDER BY FIELD(t.stage,'inprogress','inreview','todo','backlog','done'), t.priority DESC, t.due_date ASC";
         $stmt = $db->prepare($sql);
         $stmt->execute($params);
@@ -1592,6 +1659,7 @@ if ($method === 'GET') {
     if ($action === 'load_my_tasks') {
         $db  = getDB();
         $uid = (int)($_GET['uid'] ?? 0);
+        if (!in_array($AUTH['role'] ?? '', ['admin','hr','manager'], true)) $uid = (int)$AUTH['id'];   // your own list only
         if (!$uid) { echo json_encode(['success' => false, 'error' => 'uid required']); exit; }
         $stmt = $db->prepare(
             "SELECT t.*, p.name AS project_name, p.client_name
@@ -1609,6 +1677,7 @@ if ($method === 'GET') {
         $db     = getDB();
         $taskId = (int)($_GET['task_id'] ?? 0);
         if (!$taskId) { echo json_encode(['success' => false, 'error' => 'task_id required']); exit; }
+        if (!canTouchTask($db, $AUTH, $taskId, 'update')) { http_response_code(403); echo json_encode(['success'=>false,'error'=>"You're not on this task's project."]); exit; }
         $stmt = $db->prepare("SELECT * FROM task_comments WHERE task_id = ? ORDER BY created_at ASC");
         $stmt->execute([$taskId]);
         echo json_encode(['success' => true, 'comments' => $stmt->fetchAll()]);
@@ -1617,13 +1686,13 @@ if ($method === 'GET') {
 
     if ($action === 'load') {
         $db = getDB();
-        $employees = $db->query("SELECT id, ghl_contact_id, name, email, role, pin, pin_set, password_set, rate, status, delegate_to, added_from_ghl, manager_id, COALESCE(is_gm,0) AS is_gm FROM users WHERE status = 'active' ORDER BY name")->fetchAll();
+        $employees = $db->query("SELECT id, ghl_contact_id, name, email, role, pin_set, password_set, rate, status, delegate_to, added_from_ghl, manager_id, COALESCE(is_gm,0) AS is_gm FROM users WHERE status = 'active' ORDER BY name")->fetchAll();
         $settings = [];
         foreach ($db->query("SELECT `key`, `value` FROM settings")->fetchAll() as $row) {
             $settings[$row['key']] = $row['value'];
         }
         // Never send secrets. Signed-out visitors only get what the sign-in screen needs.
-        $SECRET_KEYS = ['ghl_api_key','webhook_secret','session_secret','manager_password','hr_password'];
+        $SECRET_KEYS = ['ghl_api_key','webhook_secret','session_secret','manager_password','hr_password','portal_secret','portal_unkeyed','embed_reports'];
         foreach (array_keys($settings) as $k) {
             if (in_array($k, $SECRET_KEYS, true) || strpos($k, 'pin_reset_') === 0 || $k === 'meeting_room_state') {
                 if (isPayRole($AUTH) && in_array($k, ['ghl_api_key','webhook_secret'], true) && $settings[$k] !== '') {
@@ -2155,6 +2224,7 @@ if ($action === 'load_task_followers') {
 if ($action === 'load_followed_tasks') {
     $db  = getDB();
     $uid = (int)($_GET['uid'] ?? 0);
+        if (!in_array($AUTH['role'] ?? '', ['admin','hr','manager'], true)) $uid = (int)$AUTH['id'];   // your own list only
     if (!$uid) { echo json_encode(['success' => false, 'error' => 'uid required']); exit; }
     try {
         $stmt = $db->prepare(
@@ -2520,8 +2590,8 @@ if (in_array($action, ['add_employee','add_manager','update_employee','assign_ma
                 exit;
             }
         }
-        $stmt = $db->prepare("INSERT INTO users (name, email, pin, pin_set, role) VALUES (?, ?, ?, ?, 'employee')");
-        $stmt->execute([$name, $email, $pin ?: null, $pin ? 1 : 0]);
+        $stmt = $db->prepare("INSERT INTO users (name, email, pin_hash, pin_set, role) VALUES (?, ?, ?, ?, 'employee')");
+        $stmt->execute([$name, $email, $pin !== '' ? password_hash($pin, PASSWORD_DEFAULT) : null, $pin !== '' ? 1 : 0]);
         $newId = $db->lastInsertId();
         sendInviteWebhook($name, $email, 'employee', $newId);
         echo json_encode(['success' => true, 'employee' => ['id' => 'e'.$newId, 'name' => $name, 'email' => $email, 'pin_set' => (bool)$pin]]);
@@ -2572,8 +2642,8 @@ if (in_array($action, ['add_employee','add_manager','update_employee','assign_ma
         if (isset($body['rate']))        { $fields[] = 'rate = ?';        $params[] = $body['rate']; }
         if (isset($body['active']))      { $fields[] = 'status = ?';      $params[] = $body['active'] ? 'active' : 'inactive'; }
         if (isset($body['role']))        { $fields[] = 'role = ?';        $params[] = $body['role']; }
-        if (isset($body['pin']))         { $fields[] = 'pin = ?';         $params[] = $body['pin'];
-                                           $fields[] = 'pin_set = 1'; }
+        if (isset($body['pin']) && $body['pin'] !== '') { $fields[] = 'pin_hash = ?'; $params[] = password_hash((string)$body['pin'], PASSWORD_DEFAULT);
+                                           $fields[] = 'pin = NULL'; $fields[] = 'pin_set = 1'; }
         if (isset($body['manager_id']))  { $fields[] = 'manager_id = ?';  $params[] = $body['manager_id'] ?: null; }
         // Password uses 'pw' param to avoid WAF keyword filter
         $pwVal = $body['pw'] ?? $body['mgr_pw'] ?? null;
@@ -2840,12 +2910,7 @@ if ($method === 'POST') {
         if (!$row) { echo json_encode(['success' => false, 'error' => 'User not found']); exit; }
         // Not set up yet — prompt first-time setup
         if (!$row['password_set']) { echo json_encode(['success' => false, 'needs_setup' => true]); exit; }
-        // Verify against hash (fall back to plaintext for legacy rows during migration)
-        if ($row['password_hash']) {
-            $valid = password_verify($password, $row['password_hash']);
-        } else {
-            $valid = ($row['password'] === $password);
-        }
+        $valid = !empty($row['password_hash']) && password_verify($password, $row['password_hash']);
         echo json_encode(['success' => $valid, 'name' => $row['name'], 'role' => $row['role']]);
         exit;
     }
@@ -2866,8 +2931,8 @@ if ($method === 'POST') {
         // Prove it's really them: their old PIN, or the old shared Manager/HR password
         $proof = setupProof($u);
         $given = (string)($body['old'] ?? ($_GET['old'] ?? ''));
-        if ($proof === 'pin' && !hash_equals((string)$u['pin'], $given)) { usleep(400000); echo json_encode(['success' => false, 'error' => 'That PIN doesn\'t match the one on file.']); exit; }
-        if ($proof === 'role_password' && !hash_equals((string)getSetting($u['role'].'_password'), $given)) { usleep(400000); echo json_encode(['success' => false, 'error' => 'That doesn\'t match the current '.ucfirst($u['role']).' password.']); exit; }
+        if ($proof === 'pin' && !pinMatches($u, $given)) { usleep(400000); echo json_encode(['success' => false, 'error' => 'That PIN doesn\'t match the one on file.']); exit; }
+        if ($proof === 'role_password' && !rolePasswordMatches($u['role'], $given)) { usleep(400000); echo json_encode(['success' => false, 'error' => 'That doesn\'t match the current '.ucfirst($u['role']).' password.']); exit; }
         if ($proof === 'email') { echo json_encode(['success' => false, 'verify' => 'email', 'error' => 'For security, create your password from the link we email you.']); exit; }
         $hash = password_hash($password, PASSWORD_DEFAULT);
         $db->prepare("UPDATE users SET password_hash = ?, password_set = 1 WHERE id = ?")->execute([$hash, $id]);
@@ -2960,8 +3025,8 @@ if ($method === 'POST') {
             echo json_encode(['success' => true, 'message' => 'Employee already exists', 'employee' => ['id' => 'e'.$existing['id'], 'name' => $name, 'email' => $email, 'role' => $existing['role']]]);
             exit;
         }
-        $stmt = $db->prepare("INSERT INTO users (name, email, pin, pin_set, role) VALUES (?, ?, ?, ?, 'employee')");
-        $stmt->execute([$name, $email, $pin ?: null, $pin ? 1 : 0]);
+        $stmt = $db->prepare("INSERT INTO users (name, email, pin_hash, pin_set, role) VALUES (?, ?, ?, ?, 'employee')");
+        $stmt->execute([$name, $email, $pin !== '' ? password_hash($pin, PASSWORD_DEFAULT) : null, $pin !== '' ? 1 : 0]);
         $newId = $db->lastInsertId();
         sendInviteWebhook($name, $email, 'employee', $newId);
         echo json_encode(['success' => true, 'employee' => ['id' => 'e'.$newId, 'name' => $name, 'email' => $email, 'pin_set' => (bool)$pin]]);
@@ -3027,8 +3092,8 @@ if ($method === 'POST') {
         if (isset($body['active']))      { $fields[] = 'status = ?';      $params[] = $body['active'] ? 'active' : 'inactive'; }
         if (isset($body['role']))        { $fields[] = 'role = ?';        $params[] = $body['role']; }
         if (isset($body['delegate_to'])) { $fields[] = 'delegate_to = ?'; $params[] = $body['delegate_to'] ?: null; }
-        if (isset($body['pin']))         { $fields[] = 'pin = ?';         $params[] = $body['pin'];
-                                           $fields[] = 'pin_set = 1'; }
+        if (isset($body['pin']) && $body['pin'] !== '') { $fields[] = 'pin_hash = ?'; $params[] = password_hash((string)$body['pin'], PASSWORD_DEFAULT);
+                                           $fields[] = 'pin = NULL'; $fields[] = 'pin_set = 1'; }
         if (isset($body['manager_id']))  { $fields[] = 'manager_id = ?';  $params[] = $body['manager_id'] ?: null; }
         if (isset($body['password']))    {
             $fields[] = 'password_hash = ?'; $params[] = password_hash($body['password'], PASSWORD_DEFAULT);
@@ -3106,7 +3171,7 @@ if ($method === 'POST') {
         $row  = $stmt->fetch();
         if (!$row) { echo json_encode(['success' => false, 'error' => 'Reset link is invalid or expired']); exit; }
         $data = json_decode($row['value'], true);
-        if (!$data || $data['token'] !== $token || strtotime($data['expires']) < time()) {
+        if (!$data || !hash_equals((string)$data['token'], $token) || strtotime($data['expires']) < time()) {
             echo json_encode(['success' => false, 'error' => 'Reset link is invalid or has expired']); exit;
         }
         // Determine role to set appropriate field
@@ -3629,7 +3694,7 @@ if ($method === 'POST') {
 
     // ── UPDATE SETTINGS ─────────────────────────────────────────────────────
     if ($action === 'update_settings') {
-        $allowed = ['manager_password','hr_password','webhook_secret','ghl_webhook_url','ghl_invite_webhook_url','ghl_notify_webhook_url','ghl_reset_webhook_url','ghl_api_key','ghl_location_id','overtime_weekly_threshold','overtime_multiplier','hr_approval_mode','hr_pay_period','team_meeting_url','ghl_ticket_webhook_url','rollover_enabled','rollover_start','rollover_months','ticket_client_emails','ghl_invoice_webhook_url','support_hour_rate','ticket_team_email','ghl_email_webhook_url','hour_packs'];
+        $allowed = ['portal_key_required','manager_password','hr_password','webhook_secret','ghl_webhook_url','ghl_invite_webhook_url','ghl_notify_webhook_url','ghl_reset_webhook_url','ghl_api_key','ghl_location_id','overtime_weekly_threshold','overtime_multiplier','hr_approval_mode','hr_pay_period','team_meeting_url','ghl_ticket_webhook_url','rollover_enabled','rollover_start','rollover_months','ticket_client_emails','ghl_invoice_webhook_url','support_hour_rate','ticket_team_email','ghl_email_webhook_url','hour_packs'];
         if (isset($body['team_meeting_url'])) {
             $mu = trim((string)$body['team_meeting_url']);
             if ($mu !== '' && !preg_match('#^https://[^\s<>"]+$#i', $mu)) { echo json_encode(['success'=>false,'error'=>'The meeting link must start with https://']); exit; }
@@ -3649,6 +3714,8 @@ if ($method === 'POST') {
         foreach ($allowed as $key) {
             if (!isset($body[$key])) continue;
             if (strpos((string)$body[$key], '••••') === 0) continue;   // unchanged masked secret
+            if ($key === 'portal_key_required') $body[$key] = $body[$key] === '1' || $body[$key] === 1 || $body[$key] === true ? '1' : '0';
+            if (in_array($key, ['manager_password','hr_password'], true) && $body[$key] !== '') $body[$key] = password_hash((string)$body[$key], PASSWORD_DEFAULT);
             setSetting($key, $body[$key]);
         }
         echo json_encode(['success' => true]);
@@ -3660,8 +3727,8 @@ if ($method === 'POST') {
         $role     = $body['role']     ?? '';
         $password = $body['password'] ?? '';
         if (!$password) { echo json_encode(['success'=>false,'error'=>'Password required']); exit; }
-        if ($role === 'manager') setSetting('manager_password', $password);
-        if ($role === 'hr')      setSetting('hr_password',      $password);
+        if ($role === 'manager') setSetting('manager_password', password_hash($password, PASSWORD_DEFAULT));
+        if ($role === 'hr')      setSetting('hr_password',      password_hash($password, PASSWORD_DEFAULT));
         echo json_encode(['success' => true]);
         exit;
     }
@@ -3738,8 +3805,20 @@ function normalizeUserIds($body) {
 }
 
 // What a person must enter to create their first password
+// The old shared Manager/HR passwords are kept only as a hash
+function rolePasswordMatches($role, $given) {
+    $h = (string)getSetting($role . '_password', '');
+    return $h !== '' && (string)$given !== '' && strpos($h, '$2y$') === 0 && password_verify((string)$given, $h);
+}
+// Old PINs are kept only as a hash, to prove who someone is when they set their first password
+function pinMatches($u, $given) {
+    $given = (string)$given;
+    if ($given === '') return false;
+    if (!empty($u['pin_hash'])) return password_verify($given, $u['pin_hash']);
+    return false;
+}
 function setupProof($u) {
-    if (!empty($u['pin_set']) && !empty($u['pin'])) return 'pin';
+    if (!empty($u['pin_set']) && !empty($u['pin_hash'])) return 'pin';
     if (in_array($u['role'], ['manager','hr']) && getSetting($u['role'].'_password') !== '') return 'role_password';
     return 'email';   // no old credential to prove who they are: they set it up from an emailed link
 }
@@ -3865,8 +3944,13 @@ function taskRulesCheck($db, $auth, $projectId, $assignee) {
 }
 
 // ── Password setup / reset links ─────────────────────────────────────────
+// Links in emails (password setup/reset, ticket portal) always point at our own site: the address a
+// request came in on can be forged, so only known hosts are used, and anything else gets the live site.
 function appBaseUrl() {
-    $host = $_SERVER['HTTP_HOST'] ?? 'timesheet.genhead.com';
+    $host = strtolower((string)($_SERVER['HTTP_HOST'] ?? ''));
+    $known = ['timesheet.genhead.com', 'stagging.timesheet.genhead.com', 'staging.timesheet.genhead.com'];
+    $local = (bool)preg_match('/^(127\.0\.0\.1|localhost)(:\d+)?$/', $host);
+    if (!in_array($host, $known, true) && !$local) return 'https://timesheet.genhead.com/';
     $https = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') || ($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '') === 'https' || !preg_match('/^(127\.|localhost)/', $host);
     $dir = rtrim(str_replace('\\', '/', dirname($_SERVER['SCRIPT_NAME'] ?? '/')), '/');
     return ($https ? 'https' : 'http').'://'.$host.$dir.'/';
@@ -4101,6 +4185,7 @@ function sendInviteWebhook($name, $email, $role, $newId) {
         'role'           => $role,
         'login_url'      => $loginUrl,
         'action'         => 'new_user_invite',
+        'event'          => 'new_user_invite',   // same field the other access emails use
         'credential_type' => 'password',
         'expires_in'      => '7 days',
     ];

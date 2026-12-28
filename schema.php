@@ -3,7 +3,7 @@
 // Safe to run repeatedly: it only ADDS missing tables/columns. It never drops,
 // renames or changes existing data. Runs once per SCHEMA_VERSION, then skips.
 
-define('SCHEMA_VERSION', '2026-11-10.1');
+define('SCHEMA_VERSION', '2026-12-28.1');
 
 function ensureSchema($db) {
     static $done = false;
@@ -276,6 +276,26 @@ function ensureSchema($db) {
             }
         } catch (Exception $e) { error_log('period date fix: ' . $e->getMessage()); }
     }
+
+    // No credentials in plain text: hash old passwords, PINs and the shared Manager/HR passwords, then clear the plain copies.
+    // Everyone keeps signing in with what they already know.
+    $add('users', 'pin_hash', "VARCHAR(255) NULL");
+    try {
+        if ($hasCol('users', 'password')) {
+            $up = $db->prepare("UPDATE users SET password_hash = ?, password = NULL WHERE id = ?");
+            foreach ($db->query("SELECT id, password FROM users WHERE (password_hash IS NULL OR password_hash = '') AND password IS NOT NULL AND password <> ''")->fetchAll() as $u)
+                $up->execute([password_hash((string)$u['password'], PASSWORD_DEFAULT), (int)$u['id']]);
+            $db->exec("UPDATE users SET password = NULL WHERE password_hash IS NOT NULL AND password_hash <> '' AND password IS NOT NULL");
+        }
+        if ($hasCol('users', 'pin')) {
+            $up = $db->prepare("UPDATE users SET pin_hash = ?, pin = NULL WHERE id = ?");
+            foreach ($db->query("SELECT id, pin FROM users WHERE pin IS NOT NULL AND pin <> ''")->fetchAll() as $u)
+                $up->execute([password_hash((string)$u['pin'], PASSWORD_DEFAULT), (int)$u['id']]);
+        }
+        $up = $db->prepare("UPDATE settings SET `value` = ? WHERE `key` = ?");
+        foreach ($db->query("SELECT `key`, `value` FROM settings WHERE `key` IN ('manager_password','hr_password')")->fetchAll() as $r)
+            if ($r['value'] !== '' && strpos($r['value'], '$2y$') !== 0) $up->execute([password_hash((string)$r['value'], PASSWORD_DEFAULT), $r['key']]);
+    } catch (Exception $e) { error_log('hash credentials: ' . $e->getMessage()); }
 
     try {
         $db->prepare("INSERT INTO settings (`key`, `value`) VALUES ('schema_version', ?) ON DUPLICATE KEY UPDATE `value` = VALUES(`value`)")

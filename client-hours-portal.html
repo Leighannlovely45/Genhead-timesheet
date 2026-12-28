@@ -247,6 +247,15 @@ const $ = s => document.querySelector(s);
 const esc = v => String(v == null ? '' : v).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const params = new URLSearchParams(location.search);
 const LOC = params.get('location') || params.get('loc') || params.get('id') || '';
+// The portal code from the GenSuite menu link. It goes with every request so the location ID alone can't open the portal.
+const KEY = params.get('key') || '';
+(() => {
+  const orig = window.fetch.bind(window);
+  window.fetch = (input, init) => {
+    if (KEY && typeof input === 'string' && input.indexOf(API + '?') === 0 && input.indexOf('&key=') < 0) input += '&key=' + encodeURIComponent(KEY);
+    return orig(input, init);
+  };
+})();
 const state = { tab: params.get('tab') === 'requests' ? 'requests' : 'hours', hours: null, month: null, tickets: null, categories: null, client: '' };
 const store = { get(k) { try { return localStorage.getItem(k) || ''; } catch (e) { return ''; } }, set(k, v) { try { localStorage.setItem(k, v); } catch (e) {} } };
 
@@ -261,7 +270,11 @@ const ICONS = {
   warn: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 9v4M12 17h.01"/><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg>'
 };
 
-async function getJSON(url) { const r = await fetch(url); return r.json(); }
+async function getJSON(url) {
+  const r = await fetch(url); const j = await r.json();
+  if (r.status === 403 && j && j.portal_code === false) { fatal(j.error); throw new Error('portal code'); }
+  return j;
+}
 
 async function init() {
   if (!LOC) { fatal('Please open this page from the Support menu in your GenSuite account.'); return; }
@@ -421,7 +434,7 @@ function requestsHTML() {
       </div>
       <div class="req-s">${esc(t.subject)}</div>
       <div class="req-m">${esc(t.category)} · Sent ${esc(fmtDate(t.created_at, { month: 'short', day: 'numeric', year: 'numeric' }))}${t.updated_at && t.updated_at !== t.created_at ? ` · Updated ${esc(fmtDate(t.updated_at))}` : ''}</div>
-      ${(t.files || []).length ? `<div class="req-shots">${t.files.map(f => { const u = `${API}?action=client_ticket_file&location_id=${encodeURIComponent(LOC)}&token=${encodeURIComponent(f.token)}`; return `<a href="${u}" target="_blank" rel="noopener" title="${esc(f.name)}"><img src="${u}" alt="${esc(f.name)}" loading="lazy"></a>`; }).join('')}</div>` : ''}
+      ${(t.files || []).length ? `<div class="req-shots">${t.files.map(f => { const u = `${API}?action=client_ticket_file&location_id=${encodeURIComponent(LOC)}&key=${encodeURIComponent(KEY)}&token=${encodeURIComponent(f.token)}`; return `<a href="${u}" target="_blank" rel="noopener" title="${esc(f.name)}"><img src="${u}" alt="${esc(f.name)}" loading="lazy"></a>`; }).join('')}</div>` : ''}
       ${(t.replies || []).map(r => r.mine ? `<div class="reply mine"><div class="rf">You replied · ${esc(fmtDate(r.at))}</div>${esc(r.text)}</div>` : `<div class="reply"><div class="rf">${esc(r.from)} from Genhead · ${esc(fmtDate(r.at))}</div>${esc(r.text)}</div>`).join('')}
       <div class="rbox" id="rb-${esc(t.number)}"><button class="btn btn-ghost" onclick="openReply('${esc(t.number)}')">${ICONS.chat} ${t.status === 'resolved' ? 'Still need help? Reply' : 'Reply'}</button></div>
     </div>`).join('')}</div>`;

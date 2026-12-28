@@ -96,6 +96,25 @@ jobs:
           # Retired files that must not stay on the server (named one by one; nothing else is deleted)
           ssh -i ~/.ssh/id_rsa -p ${CPANEL_PORT:-22} "$CPANEL_USER@$CPANEL_HOST" \
             "rm -f '$PROD_DEPLOY_PATH/client_hours_api_block.php'"
+          # Security headers: live keeps its own .htaccess; only the managed block is replaced
+          # (a dated copy of the old .htaccess is kept next to it first)
+          scp -i ~/.ssh/id_rsa -P ${CPANEL_PORT:-22} deploy/htaccess-security.conf "$CPANEL_USER@$CPANEL_HOST:$PROD_DEPLOY_PATH/.htaccess-security.tmp"
+          ssh -i ~/.ssh/id_rsa -p ${CPANEL_PORT:-22} "$CPANEL_USER@$CPANEL_HOST" bash -s -- "$PROD_DEPLOY_PATH" <<'SH'
+          set -e
+          cd "$1"
+          touch .htaccess
+          cp .htaccess ".htaccess.bak-$(date +%Y%m%d-%H%M%S)"
+          # drop an older managed block and the old allow-everything header lines, keep everything else
+          awk '/^# BEGIN genhead-security/{skip=1} !skip{print} /^# END genhead-security/{skip=0}' .htaccess \
+            | grep -v -x -e '# Allow GHL to embed this page in an iframe' \
+                         -e 'Header always unset X-Frame-Options' \
+                         -e 'Header set X-Frame-Options "ALLOWALL"' \
+                         -e 'Header always set Content-Security-Policy "frame-ancestors \*"' \
+                         -e 'Header set Access-Control-Allow-Origin "\*"' > .htaccess.new || true
+          cat .htaccess-security.tmp >> .htaccess.new
+          mv .htaccess.new .htaccess
+          rm -f .htaccess-security.tmp
+          SH
 
       - name: Smoke test live
         env:
@@ -121,6 +140,10 @@ jobs:
           echo "password in the address → HTTP $code"; [ "$code" = "400" ] || { echo "::error::Passwords accepted in the address"; exit 1; }
           code=$(curl -s -o /dev/null -w '%{http_code}' "$U/api.php?action=archive_project&project_id=0")
           echo "archive_project without sign-in → HTTP $code"; [ "$code" = "401" ] || { echo "::error::Project changes open without sign-in"; exit 1; }
+          hdr=$(curl -sI "$U/index.html" | tr -d '\r')
+          echo "$hdr" | grep -qi '^content-security-policy-report-only:.*frame-ancestors' || { echo "::error::Embedding report header missing on pages"; exit 1; }
+          acao=$(curl -sI "$U/api.php?action=load" | tr -d '\r' | grep -i '^access-control-allow-origin:' || true)
+          echo "API cross-site header: ${acao:-none}"; echo "$acao" | grep -q '\*' && { echo "::error::API still allows every site"; exit 1; }
           # (this host answers missing .php files with a 500, so check the content, not the code)
           code=$(curl -s -o leftover.txt -w '%{http_code}' "$U/client_hours_api_block.php")
           echo "leftover code file → HTTP $code"; if grep -q 'getDB\|\$action' leftover.txt; then echo "::error::Leftover code file is still served"; exit 1; fi
