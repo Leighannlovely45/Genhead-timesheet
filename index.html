@@ -697,7 +697,7 @@ function renderNameSuggestions(query){
   if(matches.length===0){ list.style.display='none'; return; }
   list.innerHTML=matches.map(e=>{
     const label=buildEmpLabel(e);
-    return `<div class="name-suggestion" data-id="${e.id}" data-label="${label.replace(/"/g,'&quot;')}">${label}</div>`;
+    return `<div class="name-suggestion" data-id="${escHtml(e.id)}" data-label="${escHtml(label)}">${escHtml(label)}</div>`;
   }).join('');
   list.style.display='block';
   list.querySelectorAll('.name-suggestion').forEach(el=>{
@@ -1251,7 +1251,7 @@ function renderTS(uid){
   const topBack=(!isViewing&&cur._vid&&["manager","hr","admin"].includes(cur.role))
     ?`<div style="margin-bottom:.6rem"><button class="btn btn-outline" style="font-size:.8rem;padding:.35rem .8rem" onclick="backDash()">&#8592; Back to Dashboard</button></div>`:'';
   let h=`${topBack}<div class="emp-info">
-    <div><div class="emp-name">${emp.name}</div><div class="emp-period">${PERIODS[pidx]} &middot; Bi-Weekly Timesheet</div></div>
+    <div><div class="emp-name">${escHtml(emp.name)}</div><div class="emp-period">${PERIODS[pidx]} &middot; Bi-Weekly Timesheet</div></div>
     ${(role==="admin"||role==="hr")?`<div class="field"><label>Pay Rate ($/hr)</label><input type="number" id="pr" value="${d.rate}" placeholder="0.00" min="0" step="0.01" readonly title="Pay rates are set on the Team tab"></div>`:''}
     <div class="ts-save-wrap">
       ${statusBadge(d.status||(d.submitted?"submitted":"draft"))}
@@ -1655,7 +1655,7 @@ function doExport(){
   [...d.entries].sort((a,b)=>a.day-b.day||a.ei-b.ei).forEach(en=>{
     if(!en.hrs&&!en.co)return;
     const dt=pdate(pidx,en.day),h=pfl(en.hrs);
-    csv+=`${cur.name},"${PERIODS[pidx]}",${DAYS[en.day%7]},${dt.toLocaleDateString("en-US",{month:"short",day:"numeric"})},"${en.co}","${en.del}",${btLabel(en.bt||BT_DEFAULT)},${h},${rt},${fm(h*rt)}\n`;
+    csv+=`${csvQ(cur.name)},"${PERIODS[pidx]}",${DAYS[en.day%7]},${dt.toLocaleDateString("en-US",{month:"short",day:"numeric"})},"${en.co}","${en.del}",${btLabel(en.bt||BT_DEFAULT)},${h},${rt},${fm(h*rt)}\n`;
   });
   const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([csv],{type:"text/csv"}));
   a.download=`${cur.name.replace(/ /g,"_")}_${PERIODS[pidx].replace(/ /g,"_")}.csv`;a.click();
@@ -2818,7 +2818,7 @@ function renderMasterTab(d){
       const x=i*(bW+6)+5;
       return`<rect x="${x}" y="${80-bH-8}" width="${bW}" height="${bH}" fill="rgba(255,255,255,.18)" rx="3"/>
         <rect x="${x}" y="${80-bBH-8}" width="${bW}" height="${bBH}" fill="#03AD8F" rx="3"/>
-        <text x="${x+bW/2}" y="78" text-anchor="middle" font-size="7" fill="rgba(255,255,255,.6)">${r.name}</text>`;
+        <text x="${x+bW/2}" y="78" text-anchor="middle" font-size="7" fill="rgba(255,255,255,.6)">${escHtml(r.name)}</text>`;
     }).join('')}
   </svg>`:'<div style="color:rgba(255,255,255,.4);font-size:.78rem;padding:.5rem 0">No data</div>';
 
@@ -3082,28 +3082,28 @@ async function exportReportCSV(){
   csvParts.push('Employee,Total Hours,Billable,Non-Billable,Marketing,Total Pay,Status');
   (d.master||[]).forEach(r=>{
     const stLbl=r.status==='none'?'No timecard':r.status==='mixed'?(r.statuses||[]).join('/'):r.status;
-    csvParts.push(`"${r.employee}",${fmt(r.total_hours)},${fmt(r.billable_hours)},${fmt(r.nonbillable_hours)},${fmt(r.marketing_hours)},${r.total_pay?parseFloat(r.total_pay).toFixed(2):''},${stLbl}`);
+    csvParts.push(`${csvQ(r.employee)},${fmt(r.total_hours)},${fmt(r.billable_hours)},${fmt(r.nonbillable_hours)},${fmt(r.marketing_hours)},${r.total_pay?parseFloat(r.total_pay).toFixed(2):''},${stLbl}`);
   });
   csvParts.push('');
   // Billable
   csvParts.push('BILLABLE HOURS BY CLIENT');
   csvParts.push('Client,Type,Hours,Team Cost');
   (d.billable||[]).forEach(c=>{
-    csvParts.push(`"${c.client}","${c.type||''}",${fmt(c.hours)},${c.cost?fmt(c.cost):''}`);
+    csvParts.push(`${csvQ(c.client)},${csvQ(c.type||'')},${fmt(c.hours)},${c.cost?fmt(c.cost):''}`);
   });
   csvParts.push('');
   // Non-billable
   csvParts.push('NON-BILLABLE HOURS BY CLIENT');
   csvParts.push('Client,Type,Hours,Team');
   (d.nonbillable||[]).forEach(c=>{
-    csvParts.push(`"${c.client}","${c.type||''}",${fmt(c.hours)},"${c.employees||''}"`);
+    csvParts.push(`${csvQ(c.client)},${csvQ(c.type||'')},${fmt(c.hours)},"${c.employees||''}"`);
   });
   csvParts.push('');
   // Marketing
   csvParts.push('MARKETING HOURS BY CLIENT');
   csvParts.push('Client,Type,Hours,Team');
   (d.marketing||[]).forEach(c=>{
-    csvParts.push(`"${c.client}","${c.type||''}",${fmt(c.hours)},"${c.employees||''}"`);
+    csvParts.push(`${csvQ(c.client)},${csvQ(c.type||'')},${fmt(c.hours)},"${c.employees||''}"`);
   });
   csvParts.push('');
   // Projections
@@ -3113,7 +3113,7 @@ async function exportReportCSV(){
     const est=parseFloat(p.estimated_hours||0);
     const logged=parseFloat(p.logged_hours||0);
     const pct=est?Math.round(logged/est*100):0;
-    csvParts.push(`"${p.name}","${p.client_name||''}","${p.billing_type||''}",${est||''},${fmt(logged)},${est?pct+'%':''},"${p.done_count||0}/${p.task_count||0}","${p.due_date||''}","${p.status||''}"`);
+    csvParts.push(`${csvQ(p.name)},${csvQ(p.client_name||'')},"${p.billing_type||''}",${est||''},${fmt(logged)},${est?pct+'%':''},"${p.done_count||0}/${p.task_count||0}","${p.due_date||''}","${p.status||''}"`);
   });
   const csv=csvParts.join('\n');
   const a=document.createElement('a');
@@ -3194,7 +3194,7 @@ function exportMaster(){
   emps.forEach(emp=>{
     const d=gd(emp.id,pidx),h=d.entries.reduce((s,e)=>s+pfl(e.hrs),0),rt=pfl(d.rate);
     const bd=calcBreakdown(d);
-    csv+=`${emp.name},"${PERIODS[pidx]}",${h.toFixed(1)},${bd.billable.h.toFixed(1)},${bd.nonbillable.h.toFixed(1)},${bd.marketing.h.toFixed(1)},${rt},${fm(h*rt)},${d.submitted?"Submitted":"Pending"}\n`;
+    csv+=`${csvQ(emp.name)},"${PERIODS[pidx]}",${h.toFixed(1)},${bd.billable.h.toFixed(1)},${bd.nonbillable.h.toFixed(1)},${bd.marketing.h.toFixed(1)},${rt},${fm(h*rt)},${d.submitted?"Submitted":"Pending"}\n`;
   });
   const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([csv],{type:"text/csv"}));
   a.download=`Genhead_Master_Payroll_${PERIODS[pidx].replace(/ /g,"_")}.csv`;a.click();
@@ -3915,7 +3915,7 @@ async function renderClients(){
     const rows=clients.map(c=>{
       const color=typeColor[c.type]||"#94a3b8";
       return `<tr>
-        <td><strong>${c.name}</strong></td>
+        <td><strong>${escHtml(c.name)}</strong></td>
         <td><span style="background:${color}22;color:${color};padding:.2rem .5rem;border-radius:5px;font-size:.73rem;font-weight:600">${c.type||"—"}</span></td>
         <td style="font-size:.76rem;color:var(--mid)">${c.ghl_contact_id||c.location_id||"—"}</td>
         <td style="white-space:nowrap">
@@ -5244,8 +5244,10 @@ async function _pmDeleteTask(taskId){
 
 function escHtml(str){
   if(!str)return '';
-  return String(str).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+  return String(str).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 }
+// One CSV cell: quoted, inner quotes doubled, and no leading = + - @ so a spreadsheet never runs it as a formula
+function csvQ(v){let t=String(v==null?"":v);if(/^[=+\-@\t\r]/.test(t))t="'"+t;return '"'+t.replace(/"/g,'""')+'"';}
 
 // ── SETTINGS ──────────────────────────────────────────────────────────────
 function renderSettings(){
