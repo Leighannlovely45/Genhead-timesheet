@@ -1381,6 +1381,12 @@ function renderTS(uid){
       <span id="save-confirm" class="ts-save-note">${(!isViewing&&d.submitted)?'Already submitted &mdash; edits save when you Resubmit':''}</span>
     </div>
   </div>`;
+  if(!isViewing&&(d.status==="submitted"||d.status==="under_review")){
+    h+=`<div class="ts-review-note" style="background:#fde04714;border:1px solid #fde04755;display:flex;align-items:center;gap:.8rem;flex-wrap:wrap">
+      <span style="flex:1;min-width:200px"><strong style="color:#ca8a04">Waiting for review.</strong> Need to change something? Take it back to keep working on it, then submit again. You can do this until it's approved.</span>
+      <button class="btn btn-outline" id="tb-btn" style="color:#ca8a04;border-color:#ca8a0466" onclick="takeBackTimesheet()">&#8617; Take back</button>
+    </div>`;
+  }
   if(d.status==="returned"||d.status==="rejected"){
     const note=(d.comments||[])[0];
     const m=STATUS_META[d.status];
@@ -1741,6 +1747,21 @@ function recalc(uid){
 }
 
 // ── SUBMIT ────────────────────────────────────────────────────────────────
+async function takeBackTimesheet(){
+  const d=gd(cur.id,pidx);
+  const btn=document.getElementById("tb-btn");if(btn){btn.disabled=true;btn.textContent="Taking back\u2026";}
+  if(!d.tsId){d.loaded=false;await loadDraft(cur.id,pidx);}
+  const r=d.tsId?await api({action:"withdraw_timesheet",timesheet_id:d.tsId}):{ok:false,error:"Couldn't find this timecard \u2014 refresh and try again."};
+  if(r.ok){
+    d.status="draft";d.submitted=false;
+    showToast("Taken back \u2014 it's a draft again. Submit when you're ready.");
+  }else{
+    if(r.status){d.status=r.status;d.submitted=r.status!=="draft";}
+    showToast(r.error||"Couldn't take it back. Please try again.");
+  }
+  renderTS(cur.id);
+  if(typeof tmRefresh==="function")tmRefresh();
+}
 async function doSubmit(){
   const d=gd(cur.id,pidx);
   if(_autoSaveTimer){clearTimeout(_autoSaveTimer);_autoSaveTimer=null;}

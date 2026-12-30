@@ -1477,7 +1477,9 @@ function timerRecord($db, $u, $target, $note, $from, $to) {
         if ($sheet && in_array($sheet['status'], ['submitted','under_review','approved'], true)) {
             tsUnlock($db, $lk);
             return ['ok' => false, 'locked' => true, 'hours' => $added,
-                    'error' => "Your {$per['period']} timesheet is already " . ($sheet['status'] === 'approved' ? 'approved' : 'submitted') . ", so the timer's time can't be added. Ask your reviewer to reopen it, or discard the timer."];
+                    'error' => $sheet['status'] === 'approved'
+                        ? "Your {$per['period']} timesheet is already approved, so the timer's time can't be added. Ask your reviewer to reopen it, or discard the timer."
+                        : "Your {$per['period']} timesheet is submitted, so the timer's time can't be added yet. Click Take back on your timesheet, then stop the timer again."];
         }
         $rate = (float)($u['rate'] ?? 0);
         if (!$sheet) {
@@ -3689,6 +3691,38 @@ if ($method === 'POST') {
     }
 
     // ── RETURN TIMESHEET ────────────────────────────────────────────────────
+    // ── TAKE BACK (the owner pulls back their own timecard before it's reviewed) ──
+    if ($action === 'withdraw_timesheet') {
+        $tsId = (int)($body['timesheet_id'] ?? 0);
+        $stmt = $db->prepare("SELECT * FROM timesheets WHERE id = ?"); $stmt->execute([$tsId]);
+        $before = $stmt->fetch();
+        if (!$before) { echo json_encode(['success'=>false,'error'=>'Timesheet not found']); exit; }
+        if ((int)$before['user_id'] !== (int)$AUTH['id']) { http_response_code(403); echo json_encode(['success'=>false,'error'=>'You can only take back your own timecard.']); exit; }
+        $lk = tsLock($db, (int)$AUTH['id'], $before['period']);
+        // Only while it's still waiting — the status check is part of the update so a review can't slip in between
+        $upd = $db->prepare("UPDATE timesheets SET status='draft', submitted_at=NULL WHERE id=? AND status IN ('submitted','under_review')");
+        $upd->execute([$tsId]);
+        tsUnlock($db, $lk);
+        if (!$upd->rowCount()) {
+            $now = $db->prepare("SELECT status FROM timesheets WHERE id=?"); $now->execute([$tsId]); $st = $now->fetchColumn();
+            echo json_encode(['success'=>false,'status'=>$st,'error'=> $st === 'approved' ? 'This timecard was already approved. Ask your reviewer to reopen it.' : 'This timecard is no longer waiting for review.']);
+            exit;
+        }
+        logAudit($tsId, (int)$AUTH['id'], 'withdrawn_by_employee', $before, ['status'=>'draft']);
+        $mgr = $db->prepare("SELECT m.name, m.email FROM users u LEFT JOIN users m ON m.id = u.manager_id WHERE u.id = ?");
+        $mgr->execute([(int)$AUTH['id']]); $m = $mgr->fetch() ?: ['name'=>'','email'=>''];
+        fireNotificationWebhook($db, 'timecard_withdrawn', [
+            'employee_name'  => $AUTH['name'] ?? '',
+            'employee_email' => $AUTH['email'] ?? '',
+            'manager_name'   => $m['name'] ?? '',
+            'manager_email'  => $m['email'] ?? '',
+            'period'         => $before['period'],
+            'review_url'     => 'https://timesheet.genhead.com/',
+        ]);
+        echo json_encode(['success'=>true,'status'=>'draft']);
+        exit;
+    }
+
     if ($action === 'return_timesheet') {
         $tsId         = (int)($body['timesheet_id'] ?? 0);
         $own = $db->prepare("SELECT user_id FROM timesheets WHERE id = ?"); $own->execute([$tsId]);
