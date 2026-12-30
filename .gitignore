@@ -5,3 +5,4 @@ error_log
 *.log
 request_log.txt
 .well-known/
+reminders_key.php

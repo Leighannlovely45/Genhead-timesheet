@@ -1,0 +1,43 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>You were away</title>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{font-family:'Segoe UI',system-ui,-apple-system,sans-serif;background:#08153A;color:#fff;font-size:13px;padding:16px}
+  h1{font-size:17px;margin-bottom:4px}
+  .sub{font-size:12px;color:rgba(255,255,255,.6);line-height:1.45}
+  .box{background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.12);border-radius:9px;padding:10px 12px;margin:12px 0}
+  .big{font-size:22px;font-weight:700;color:#03AD8F;font-family:Consolas,monospace}
+  .btn{display:block;width:100%;border:none;border-radius:8px;padding:10px 12px;font-size:13px;font-weight:600;cursor:pointer;font-family:inherit;margin-top:8px;text-align:left}
+  .btn small{display:block;font-weight:400;font-size:11.5px;opacity:.8;margin-top:2px}
+  .keep{background:#03AD8F;color:#fff}.discard{background:rgba(239,68,68,.16);color:#fecaca;border:1px solid rgba(239,68,68,.45)}
+  .move{background:rgba(255,255,255,.08);color:#fff;border:1px solid rgba(255,255,255,.22)}
+  select,input{width:100%;padding:8px 9px;border-radius:7px;border:1px solid rgba(255,255,255,.18);background:rgba(255,255,255,.07);color:#fff;font-size:13px;font-family:inherit;margin-top:6px}
+  select option{color:#111}
+  .hidden{display:none}
+  .err{color:#fecaca;font-size:12px;margin-top:8px}
+</style>
+</head>
+<body>
+  <h1>Welcome back</h1>
+  <div class="sub" id="what">Your timer kept running while you were away.</div>
+  <div class="box">
+    <div class="sub">Away from <b id="from">—</b> to <b id="to">—</b></div>
+    <div class="big" id="dur">0 min</div>
+    <div class="sub" id="timerFor"></div>
+  </div>
+  <button class="btn keep" id="keep">Keep it<small>I was still working on this</small></button>
+  <button class="btn discard" id="discard">Discard the away time<small>Only the time before I left is added</small></button>
+  <button class="btn move" id="moveBtn">Move it to something else<small>e.g. a meeting or a call for another client</small></button>
+  <div id="moveSec" class="hidden">
+    <select id="mClient"></select>
+    <select id="mTask"></select>
+    <input id="mNote" maxlength="255" placeholder="Note, e.g. Client call">
+    <button class="btn keep" id="moveGo">Move the away time</button>
+  </div>
+  <div class="err" id="err"></div>
+  <script src="idle.js"></script>
+</body>
+</html>

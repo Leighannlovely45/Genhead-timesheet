@@ -195,6 +195,49 @@ $ROLE_RULES += ['add_project'=>['admin','hr','manager'], 'archive_project'=>['ad
 if (in_array($action, ['create_test_admin', 'set_pin', 'verify_pin', 'upsert_time', 'fire_webhook'], true)) {
     http_response_code(410); echo json_encode(['success' => false, 'error' => 'This action has been removed.']); exit;
 }
+// ── END-OF-DAY REMINDERS ──────────────────────────────────────────────
+// A scheduled job calls this every 30 minutes with the key the deploy puts in reminders_key.php.
+// Anyone whose workday just ended (their own time zone, Mon–Fri) with no hours logged today and no
+// running timer gets one reminder through the Notification webhook (event timesheet_reminder).
+if ($action === 'run_reminders') {
+    $keyFile = __DIR__ . '/reminders_key.php';
+    $want = is_file($keyFile) ? (string)(include $keyFile) : '';
+    $given = (string)($_SERVER['HTTP_X_REMINDER_KEY'] ?? '');
+    if (strlen($want) < 24 || !hash_equals($want, $given)) { http_response_code(403); echo json_encode(['success'=>false,'error'=>'Bad key']); exit; }
+    $db = getDB(); ensureTimers($db);
+    $dry = !empty($_GET['dry']);
+    $sent = []; $skipped = 0;
+    $users = $db->query("SELECT * FROM users WHERE status = 'active' AND COALESCE(reminders_on,1) = 1 AND email IS NOT NULL AND email <> ''")->fetchAll();
+    $base = 'https://timesheet.genhead.com/';
+    foreach ($users as $u) {
+        $now = new DateTime('now', userTz($u));
+        if ((int)$now->format('N') > 5) { $skipped++; continue; }                  // weekends
+        $end = DateTime::createFromFormat('Y-m-d H:i', $now->format('Y-m-d') . ' ' . ($u['day_end'] ?: '17:00'), userTz($u));
+        if (!$end || $now < $end || $now->getTimestamp() > $end->getTimestamp() + 2 * 3600) { $skipped++; continue; }   // within 2h after day end
+        $today = $now->format('Y-m-d');
+        if ((string)$u['last_reminded'] === $today) { $skipped++; continue; }
+        $tm = $db->prepare("SELECT 1 FROM timers WHERE user_id = ?"); $tm->execute([(int)$u['id']]);
+        if ($tm->fetchColumn()) { $skipped++; continue; }                          // a timer is running
+        $per = periodForDate($today); if (!$per) { $skipped++; continue; }
+        $h = $db->prepare("SELECT ts.status, COALESCE(SUM(te.hours),0) AS hrs FROM timesheets ts LEFT JOIN timesheet_entries te ON te.timesheet_id = ts.id AND te.day_index = ?
+                           WHERE ts.user_id = ? AND ts.period = ? GROUP BY ts.id");
+        $h->execute([$per['day'], (int)$u['id'], $per['period']]); $row = $h->fetch();
+        if ($row && ((float)$row['hrs'] > 0 || in_array($row['status'], ['submitted','under_review','approved'], true))) { $skipped++; continue; }
+        if (!$dry) {
+            fireNotificationWebhook($db, 'timesheet_reminder', [
+                'employee_name' => $u['name'], 'employee_email' => $u['email'], 'employee_id' => 'e' . $u['id'],
+                'date' => $today, 'date_label' => $now->format('l, M j'), 'period' => $per['period'],
+                'message' => "You haven't logged any hours for " . $now->format('l, M j') . " yet.",
+                'timesheet_url' => $base,
+            ]);
+            $db->prepare("UPDATE users SET last_reminded = ? WHERE id = ?")->execute([$today, (int)$u['id']]);
+        }
+        $sent[] = $u['name'];
+    }
+    echo json_encode(['success'=>true, 'dry_run'=>$dry, 'reminded'=>count($sent), 'skipped'=>$skipped]);
+    exit;
+}
+
 // Browsers report here when a page is embedded by a site outside the GenSuite list (step 1 of limiting embedding)
 if ($action === 'csp_report') {
     $raw = file_get_contents('php://input', false, null, 0, 8192);
@@ -1369,6 +1412,222 @@ if ($action === 'ext_track' && $method === 'POST') {
     exit;
 }
 
+// ── TIMER ───────────────────────────────────────────────────────────────
+// One running timer per person, kept here so the timesheet page, the extension and a phone all see
+// the same one (two computers can't double-count). Stopping it adds the time to that person's
+// timesheet: one line per client + task + day, kept safe when the timesheet page is saved (it uses
+// the same "added in the background" handling as the Chrome tracker, with ext_location 'timer:<client>').
+function ensureTimers($db) {
+    static $done = false; if ($done) return; $done = true;
+    try { $db->exec("CREATE TABLE IF NOT EXISTS timers (
+        user_id INT PRIMARY KEY, client_id INT NULL, task_id INT NULL, note VARCHAR(255) NULL,
+        started_at INT NOT NULL, source VARCHAR(20) NULL, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"); } catch (Exception $e) {}
+}
+function userTz($u) {
+    $tz = (string)($u['timezone'] ?? '');
+    try { return new DateTimeZone($tz !== '' ? $tz : 'America/Chicago'); } catch (Exception $e) { return new DateTimeZone('America/Chicago'); }
+}
+// What a timer may point at: an active client, and optionally a task this person can see on that client
+function timerTarget($db, $uid, $clientId, $taskId) {
+    $clientId = (int)$clientId; $taskId = (int)$taskId;
+    $t = null;
+    if ($taskId) {
+        $q = $db->prepare("SELECT t.id, t.title, t.billing_type, p.id AS project_id, p.client_id, p.billing_type AS pbt FROM tasks t JOIN projects p ON p.id = t.project_id
+            WHERE t.id = ? AND (t.assigned_to = ? OR t.created_by = ? OR EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id = p.id AND pm.user_id = ?))");
+        $q->execute([$taskId, $uid, $uid, $uid]);
+        $t = $q->fetch();
+        if (!$t) return ['error' => "That task isn't on one of your projects."];
+        if (!$clientId) $clientId = (int)$t['client_id'];
+    }
+    if (!$clientId) return ['error' => 'Pick a client.'];
+    $c = $db->prepare("SELECT id, name, billable FROM clients WHERE id = ? AND active = 1"); $c->execute([$clientId]);
+    $client = $c->fetch();
+    if (!$client) return ['error' => 'That client is not active.'];
+    $bt = $t ? ($t['billing_type'] ?: $t['pbt']) : null;
+    if (!$bt) $bt = (string)$client['billable'] === '0' ? 'nonbillable' : 'billable';
+    if (!in_array($bt, ['billable','nonbillable','marketing','growth'], true)) $bt = 'billable';
+    return ['client' => $client, 'task' => $t, 'billing_type' => $bt];
+}
+// Add [from, to) seconds to the timesheet, split at midnight in the person's time zone.
+// Returns ['ok'=>bool, 'hours'=>added, 'error'=>..., 'locked'=>bool]
+function timerRecord($db, $u, $target, $note, $from, $to) {
+    $uid = (int)$u['id']; $tz = userTz($u);
+    if ($to - $from < 30) return ['ok' => true, 'hours' => 0];   // under 30 seconds: nothing to add
+    // Split into days first so a locked period is caught before anything is written
+    $parts = []; $cur = $from;
+    while ($cur < $to) {
+        $d = (new DateTime('@' . $cur))->setTimezone($tz);
+        $next = (clone $d)->setTime(0, 0)->modify('+1 day')->getTimestamp();
+        $end = min($to, $next);
+        $parts[] = [$d->format('Y-m-d'), $end - $cur];
+        $cur = $end;
+    }
+    $clientId = (int)$target['client']['id']; $taskId = $target['task'] ? (int)$target['task']['id'] : null;
+    $projectId = $target['task'] ? (int)$target['task']['project_id'] : null;
+    $bt = $target['billing_type']; $billable = in_array($bt, ['billable','growth'], true) ? 1 : 0;
+    $note = trim((string)$note);
+    $added = 0;
+    foreach ($parts as [$date, $secs]) {
+        $per = periodForDate($date);
+        if (!$per) return ['ok' => false, 'error' => "$date isn't in a pay period.", 'hours' => $added];
+        $lk = tsLock($db, $uid, $per['period']);
+        $ts = $db->prepare("SELECT id, status FROM timesheets WHERE user_id = ? AND period = ? LIMIT 1"); $ts->execute([$uid, $per['period']]);
+        $sheet = $ts->fetch();
+        if ($sheet && in_array($sheet['status'], ['submitted','under_review','approved'], true)) {
+            tsUnlock($db, $lk);
+            return ['ok' => false, 'locked' => true, 'hours' => $added,
+                    'error' => "Your {$per['period']} timesheet is already " . ($sheet['status'] === 'approved' ? 'approved' : 'submitted') . ", so the timer's time can't be added. Ask your reviewer to reopen it, or discard the timer."];
+        }
+        $rate = (float)($u['rate'] ?? 0);
+        if (!$sheet) {
+            $db->prepare("INSERT INTO timesheets (user_id, period, period_index, period_start, period_end, status, total_hours, total_pay, pay_rate) VALUES (?,?,?,?,?,'draft',0,0,?)")
+               ->execute([$uid, $per['period'], $per['index'], $per['start'], $per['end'], $rate]);
+            $sheetId = (int)$db->lastInsertId();
+        } else $sheetId = (int)$sheet['id'];
+        $hours = round($secs / 3600, 4);
+        $loc = 'timer:' . $clientId;
+        $f = $db->prepare("SELECT id, ext_tracked, ext_adjust, deliverable FROM timesheet_entries WHERE timesheet_id = ? AND day_index = ? AND source = 'extension' AND ext_location = ? AND task_id <=> ? LIMIT 1");
+        $f->execute([$sheetId, $per['day'], $loc, $taskId]);
+        if ($line = $f->fetch()) {
+            $tracked = round((float)$line['ext_tracked'] + $hours, 4);
+            $deliv = (string)$line['deliverable'];
+            if ($note !== '' && stripos($deliv, $note) === false) $deliv = mb_substr($deliv !== '' ? "$deliv; $note" : $note, 0, 1000);
+            $db->prepare("UPDATE timesheet_entries SET ext_tracked = ?, hours = GREATEST(0, ? + COALESCE(ext_adjust,0)), deliverable = ?, billing_type = ?, billable = ?, project_id = ? WHERE id = ?")
+               ->execute([$tracked, $tracked, $deliv, $bt, $billable, $projectId, (int)$line['id']]);
+        } else {
+            $deliv = $note !== '' ? $note : ($target['task'] ? $target['task']['title'] : '');
+            $r = $db->prepare("SELECT COALESCE(MAX(row_index),-1)+1 FROM timesheet_entries WHERE timesheet_id = ? AND day_index = ?"); $r->execute([$sheetId, $per['day']]);
+            $db->prepare("INSERT INTO timesheet_entries (timesheet_id, client_id, client_label, deliverable, hours, pay_rate, billable, billing_type, day_index, row_index, source, project_id, task_id, ext_location, ext_session, ext_tracked, ext_adjust)
+                          VALUES (?,?,NULL,?,?,?,?,?,?,?,'extension',?,?,?,NULL,?,0)")
+               ->execute([$sheetId, $clientId, mb_substr($deliv, 0, 1000), $hours, $rate, $billable, $bt, $per['day'], (int)$r->fetchColumn(), $projectId, $taskId, $loc, $hours]);
+        }
+        $db->prepare("UPDATE timesheets SET total_hours = (SELECT COALESCE(SUM(hours),0) FROM timesheet_entries WHERE timesheet_id = ?),
+                      total_pay = (SELECT COALESCE(SUM(hours * pay_rate),0) FROM timesheet_entries WHERE timesheet_id = ?) WHERE id = ?")->execute([$sheetId, $sheetId, $sheetId]);
+        tsUnlock($db, $lk);
+        $added += $hours;
+    }
+    return ['ok' => true, 'hours' => round($added, 4)];
+}
+function timerState($db, $u) {
+    $q = $db->prepare("SELECT tm.*, c.name AS client_name, t.title AS task_title, p.name AS project_name FROM timers tm
+        LEFT JOIN clients c ON c.id = tm.client_id LEFT JOIN tasks t ON t.id = tm.task_id LEFT JOIN projects p ON p.id = t.project_id WHERE tm.user_id = ?");
+    $q->execute([(int)$u['id']]);
+    $t = $q->fetch();
+    // Today's hours in this person's time zone
+    $today = (new DateTime('now', userTz($u)))->format('Y-m-d');
+    $per = periodForDate($today); $todayHours = 0;
+    if ($per) {
+        $s = $db->prepare("SELECT COALESCE(SUM(te.hours),0) FROM timesheet_entries te JOIN timesheets ts ON ts.id = te.timesheet_id WHERE ts.user_id = ? AND ts.period = ? AND te.day_index = ?");
+        $s->execute([(int)$u['id'], $per['period'], $per['day']]); $todayHours = round((float)$s->fetchColumn(), 2);
+    }
+    return ['running' => $t ? ['client_id' => (int)$t['client_id'], 'client_name' => $t['client_name'], 'task_id' => $t['task_id'] ? (int)$t['task_id'] : null,
+            'task_title' => $t['task_title'], 'project_name' => $t['project_name'], 'note' => $t['note'], 'started_at' => (int)$t['started_at'],
+            'source' => $t['source'], 'elapsed' => max(0, time() - (int)$t['started_at'])] : null,
+            'now' => time(), 'today' => $today, 'today_hours' => $todayHours, 'timezone' => userTz($u)->getName(),
+            'idle_minutes' => max(3, min(120, (int)(getSetting('idle_prompt_minutes', '10') ?: 10)))];
+}
+const TIMER_LONG = 12 * 3600;   // longer than this asks before adding (forgotten timers)
+
+if (in_array($action, ['timer_status','timer_options','timer_start','timer_stop','timer_discard','timer_idle','timer_update'], true)) {
+    $db = getDB(); ensureTimers($db); ensureEntryColumns($db); ensureProjectMembers($db);
+    $uq = $db->prepare("SELECT * FROM users WHERE id = ?"); $uq->execute([(int)$AUTH['id']]); $me = $uq->fetch();
+    $uid = (int)$me['id'];
+    $in = $method === 'POST' ? (json_decode(file_get_contents('php://input'), true) ?: []) : $_GET;
+    $cur = $db->prepare("SELECT * FROM timers WHERE user_id = ?"); $cur->execute([$uid]); $run = $cur->fetch();
+    $src = in_array(($in['source'] ?? ''), ['web','extension','phone'], true) ? $in['source'] : 'web';
+
+    if ($action === 'timer_status') { echo json_encode(['success' => true] + timerState($db, $me)); exit; }
+
+    if ($action === 'timer_options') {
+        $clients = $db->query("SELECT id, name FROM clients WHERE active = 1 ORDER BY name")->fetchAll();
+        $tk = $db->prepare("SELECT t.id, t.title, t.stage, p.id AS project_id, p.name AS project_name, p.client_id FROM tasks t JOIN projects p ON p.id = t.project_id
+            WHERE p.status NOT IN ('archived','completed') AND t.stage <> 'done' AND p.client_id IS NOT NULL
+              AND (t.assigned_to = ? OR t.created_by = ? OR EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id = p.id AND pm.user_id = ?))
+            ORDER BY (t.assigned_to = ?) DESC, p.name, t.title");
+        $tk->execute([$uid, $uid, $uid, $uid]);
+        echo json_encode(['success' => true, 'clients' => $clients, 'tasks' => $tk->fetchAll()] + timerState($db, $me)); exit;
+    }
+
+    if ($method !== 'POST') { http_response_code(405); echo json_encode(['success' => false, 'error' => 'Use POST']); exit; }
+
+    if ($action === 'timer_start' || $action === 'timer_update') {
+        $target = timerTarget($db, $uid, $in['client_id'] ?? 0, $in['task_id'] ?? 0);
+        if (isset($target['error'])) { echo json_encode(['success' => false, 'error' => $target['error']]); exit; }
+        $note = mb_substr(trim((string)($in['note'] ?? '')), 0, 255);
+        $recorded = 0;
+        if ($action === 'timer_update' && $run) {
+            // Change what the running timer is for, without stopping it
+            $db->prepare("UPDATE timers SET client_id = ?, task_id = ?, note = ? WHERE user_id = ?")
+               ->execute([(int)$target['client']['id'], $target['task'] ? (int)$target['task']['id'] : null, $note ?: null, $uid]);
+            echo json_encode(['success' => true] + timerState($db, $me)); exit;
+        }
+        if ($run) {
+            // Switching: what ran so far goes to the timesheet first
+            $old = timerTarget($db, $uid, $run['client_id'], $run['task_id']);
+            if (!isset($old['error'])) {
+                $now = time();
+                if ($now - (int)$run['started_at'] > TIMER_LONG && empty($in['confirm_long'])) {
+                    echo json_encode(['success' => false, 'needs_confirm' => true, 'hours' => round(($now - (int)$run['started_at']) / 3600, 2),
+                        'error' => 'Your running timer has been going for over 12 hours. Stop it first and check the time.']); exit;
+                }
+                $r = timerRecord($db, $me, $old, $run['note'], (int)$run['started_at'], $now);
+                if (!$r['ok']) { echo json_encode(['success' => false] + $r); exit; }
+                $recorded = $r['hours'];
+            }
+        }
+        $db->prepare("REPLACE INTO timers (user_id, client_id, task_id, note, started_at, source) VALUES (?,?,?,?,?,?)")
+           ->execute([$uid, (int)$target['client']['id'], $target['task'] ? (int)$target['task']['id'] : null, $note ?: null, time(), $src]);
+        echo json_encode(['success' => true, 'recorded_hours' => $recorded] + timerState($db, $me)); exit;
+    }
+
+    if (!$run) { echo json_encode(['success' => false, 'error' => 'No timer is running.'] + timerState($db, $me)); exit; }
+    $target = timerTarget($db, $uid, $run['client_id'], $run['task_id']);
+    $start = (int)$run['started_at']; $now = time();
+
+    if ($action === 'timer_discard') {
+        $db->prepare("DELETE FROM timers WHERE user_id = ?")->execute([$uid]);
+        echo json_encode(['success' => true, 'discarded_hours' => round(($now - $start) / 3600, 2)] + timerState($db, $me)); exit;
+    }
+
+    if ($action === 'timer_stop') {
+        $end = isset($in['end_at']) ? max($start, min($now, (int)$in['end_at'])) : $now;
+        if ($end - $start > TIMER_LONG && empty($in['confirm_long'])) {
+            echo json_encode(['success' => false, 'needs_confirm' => true, 'hours' => round(($end - $start) / 3600, 2),
+                'error' => 'This timer ran for over 12 hours. Was it left on by mistake?']); exit;
+        }
+        if (isset($target['error'])) { echo json_encode(['success' => false, 'error' => $target['error'] . ' Discard the timer or pick another client.']); exit; }
+        $r = timerRecord($db, $me, $target, $run['note'], $start, $end);
+        if (!$r['ok']) { echo json_encode(['success' => false] + $r + timerState($db, $me)); exit; }
+        $db->prepare("DELETE FROM timers WHERE user_id = ?")->execute([$uid]);
+        echo json_encode(['success' => true, 'recorded_hours' => $r['hours']] + timerState($db, $me)); exit;
+    }
+
+    if ($action === 'timer_idle') {
+        // Back after being away: keep it, discard the away time, or move it to something else
+        $choice = (string)($in['choice'] ?? '');
+        $from = max($start, min($now, (int)($in['idle_from'] ?? 0)));
+        if (!in_array($choice, ['keep','discard','move'], true) || !$from) { echo json_encode(['success' => false, 'error' => 'Pick keep, discard or move.']); exit; }
+        if ($choice === 'keep') { echo json_encode(['success' => true, 'recorded_hours' => 0] + timerState($db, $me)); exit; }
+        if (isset($target['error'])) { echo json_encode(['success' => false, 'error' => $target['error']]); exit; }
+        $moveTo = null;
+        if ($choice === 'move') {
+            $moveTo = timerTarget($db, $uid, $in['move_client_id'] ?? 0, $in['move_task_id'] ?? 0);
+            if (isset($moveTo['error'])) { echo json_encode(['success' => false, 'error' => $moveTo['error']]); exit; }
+        }
+        $r = timerRecord($db, $me, $target, $run['note'], $start, $from);   // the time before going away
+        if (!$r['ok']) { echo json_encode(['success' => false] + $r); exit; }
+        $added = $r['hours'];
+        if ($moveTo) {
+            $r2 = timerRecord($db, $me, $moveTo, mb_substr(trim((string)($in['move_note'] ?? '')), 0, 255), $from, $now);
+            if (!$r2['ok']) { echo json_encode(['success' => false] + $r2); exit; }
+            $added += $r2['hours'];
+        }
+        $db->prepare("UPDATE timers SET started_at = ? WHERE user_id = ?")->execute([$now, $uid]);   // keeps running from now
+        echo json_encode(['success' => true, 'recorded_hours' => round($added, 4), 'discarded_hours' => $choice === 'discard' ? round(($now - $from) / 3600, 2) : 0] + timerState($db, $me)); exit;
+    }
+}
+
 // Table/column list (no data) — used to plan database upgrades
 if ($action === 'schema_report') {
     $db = getDB();
@@ -1686,7 +1945,7 @@ if ($method === 'GET') {
 
     if ($action === 'load') {
         $db = getDB();
-        $employees = $db->query("SELECT id, ghl_contact_id, name, email, role, pin_set, password_set, rate, status, delegate_to, added_from_ghl, manager_id, COALESCE(is_gm,0) AS is_gm FROM users WHERE status = 'active' ORDER BY name")->fetchAll();
+        $employees = $db->query("SELECT id, ghl_contact_id, name, email, role, pin_set, password_set, rate, status, delegate_to, added_from_ghl, manager_id, COALESCE(is_gm,0) AS is_gm, timezone, day_end, COALESCE(reminders_on,1) AS reminders_on FROM users WHERE status = 'active' ORDER BY name")->fetchAll();
         $settings = [];
         foreach ($db->query("SELECT `key`, `value` FROM settings")->fetchAll() as $row) {
             $settings[$row['key']] = $row['value'];
@@ -2645,6 +2904,10 @@ if (in_array($action, ['add_employee','add_manager','update_employee','assign_ma
         if (isset($body['pin']) && $body['pin'] !== '') { $fields[] = 'pin_hash = ?'; $params[] = password_hash((string)$body['pin'], PASSWORD_DEFAULT);
                                            $fields[] = 'pin = NULL'; $fields[] = 'pin_set = 1'; }
         if (isset($body['manager_id']))  { $fields[] = 'manager_id = ?';  $params[] = $body['manager_id'] ?: null; }
+        // Reminders: the person's time zone and when their workday ends
+        if (isset($body['timezone']) && in_array((string)$body['timezone'], DateTimeZone::listIdentifiers(), true)) { $fields[] = 'timezone = ?'; $params[] = (string)$body['timezone']; }
+        if (isset($body['day_end']) && preg_match('/^([01]\d|2[0-3]):[0-5]\d$/', (string)$body['day_end'])) { $fields[] = 'day_end = ?'; $params[] = (string)$body['day_end']; }
+        if (isset($body['reminders_on'])) { $fields[] = 'reminders_on = ?'; $params[] = !empty($body['reminders_on']) && $body['reminders_on'] !== '0' && $body['reminders_on'] !== 'false' ? 1 : 0; }
         // Password uses 'pw' param to avoid WAF keyword filter
         $pwVal = $body['pw'] ?? $body['mgr_pw'] ?? null;
         if ($pwVal !== null && $pwVal !== '') {
@@ -3095,6 +3358,10 @@ if ($method === 'POST') {
         if (isset($body['pin']) && $body['pin'] !== '') { $fields[] = 'pin_hash = ?'; $params[] = password_hash((string)$body['pin'], PASSWORD_DEFAULT);
                                            $fields[] = 'pin = NULL'; $fields[] = 'pin_set = 1'; }
         if (isset($body['manager_id']))  { $fields[] = 'manager_id = ?';  $params[] = $body['manager_id'] ?: null; }
+        // Reminders: the person's time zone and when their workday ends
+        if (isset($body['timezone']) && in_array((string)$body['timezone'], DateTimeZone::listIdentifiers(), true)) { $fields[] = 'timezone = ?'; $params[] = (string)$body['timezone']; }
+        if (isset($body['day_end']) && preg_match('/^([01]\d|2[0-3]):[0-5]\d$/', (string)$body['day_end'])) { $fields[] = 'day_end = ?'; $params[] = (string)$body['day_end']; }
+        if (isset($body['reminders_on'])) { $fields[] = 'reminders_on = ?'; $params[] = !empty($body['reminders_on']) && $body['reminders_on'] !== '0' && $body['reminders_on'] !== 'false' ? 1 : 0; }
         if (isset($body['password']))    {
             $fields[] = 'password_hash = ?'; $params[] = password_hash($body['password'], PASSWORD_DEFAULT);
             $fields[] = 'password_set = 1';
@@ -3694,7 +3961,7 @@ if ($method === 'POST') {
 
     // ── UPDATE SETTINGS ─────────────────────────────────────────────────────
     if ($action === 'update_settings') {
-        $allowed = ['portal_key_required','manager_password','hr_password','webhook_secret','ghl_webhook_url','ghl_invite_webhook_url','ghl_notify_webhook_url','ghl_reset_webhook_url','ghl_api_key','ghl_location_id','overtime_weekly_threshold','overtime_multiplier','hr_approval_mode','hr_pay_period','team_meeting_url','ghl_ticket_webhook_url','rollover_enabled','rollover_start','rollover_months','ticket_client_emails','ghl_invoice_webhook_url','support_hour_rate','ticket_team_email','ghl_email_webhook_url','hour_packs'];
+        $allowed = ['idle_prompt_minutes','portal_key_required','manager_password','hr_password','webhook_secret','ghl_webhook_url','ghl_invite_webhook_url','ghl_notify_webhook_url','ghl_reset_webhook_url','ghl_api_key','ghl_location_id','overtime_weekly_threshold','overtime_multiplier','hr_approval_mode','hr_pay_period','team_meeting_url','ghl_ticket_webhook_url','rollover_enabled','rollover_start','rollover_months','ticket_client_emails','ghl_invoice_webhook_url','support_hour_rate','ticket_team_email','ghl_email_webhook_url','hour_packs'];
         if (isset($body['team_meeting_url'])) {
             $mu = trim((string)$body['team_meeting_url']);
             if ($mu !== '' && !preg_match('#^https://[^\s<>"]+$#i', $mu)) { echo json_encode(['success'=>false,'error'=>'The meeting link must start with https://']); exit; }
@@ -3714,6 +3981,7 @@ if ($method === 'POST') {
         foreach ($allowed as $key) {
             if (!isset($body[$key])) continue;
             if (strpos((string)$body[$key], '••••') === 0) continue;   // unchanged masked secret
+            if ($key === 'idle_prompt_minutes') $body[$key] = (string)max(3, min(120, (int)$body[$key]));
             if ($key === 'portal_key_required') $body[$key] = $body[$key] === '1' || $body[$key] === 1 || $body[$key] === true ? '1' : '0';
             if (in_array($key, ['manager_password','hr_password'], true) && $body[$key] !== '') $body[$key] = password_hash((string)$body[$key], PASSWORD_DEFAULT);
             setSetting($key, $body[$key]);

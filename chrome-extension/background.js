@@ -9,6 +9,8 @@ const IDLE_SECONDS = 120;                          // pause after 2 minutes with
 const MAX_GAP_MS = 150 * 1000;                     // longer gaps = computer asleep; not counted
 const KEEP_DAYS = 3;
 const NEW_SESSION_AFTER_MS = 60 * 60 * 1000;      // a break of 1 hour or more starts a new session
+// The timer (started here, on the timesheet page or a phone) lives on the server. While it runs,
+// automatic GenSuite tracking pauses so the same minutes are never counted twice.
 
 chrome.idle.setDetectionInterval(IDLE_SECONDS);
 
@@ -58,7 +60,9 @@ async function evaluate(reasonHint) {
   const { auth, run = {}, lastCountedAt = 0, forceNewSession = false } = await get(['auth', 'run', 'lastCountedAt', 'forceNewSession']);
   let want = null, reason = reasonHint || '';
 
+  const { timer } = await get('timer');
   if (!auth || !auth.token) reason = 'signed_out';
+  else if (timer) reason = 'timer_running';
   else {
     const idle = await chrome.idle.queryState(IDLE_SECONDS);
     if (idle !== 'active') reason = idle;           // 'idle' or 'locked'
@@ -139,22 +143,56 @@ async function updateBadge() {
   chrome.action.setBadgeBackgroundColor({ color: '#03AD8F' });
 }
 
+// ── timer: keep a copy of the server's timer, and ask about away time ──────
+async function refreshTimer() {
+  const { auth } = await get('auth');
+  if (!auth || !auth.token) { await set({ timer: null }); return null; }
+  try {
+    const r = await fetch(`${API}?action=timer_status&t=${Date.now()}`, { headers: { 'X-TS-Auth': auth.token } });
+    if (r.status === 401) return null;
+    const d = await r.json();
+    if (!d || !d.success) return null;
+    await set({ timer: d.running || null, timerOffset: d.now * 1000 - Date.now(), idleMinutes: d.idle_minutes || 10 });
+    return d;
+  } catch (e) { return null; }   // offline: keep the last copy
+}
+async function onIdleChange(state) {
+  const now = Date.now();
+  const { timer, idleSince, idleMinutes = 10 } = await get(['timer', 'idleSince', 'idleMinutes']);
+  if (state !== 'active') {
+    // chrome reports "idle" after IDLE_SECONDS without input, so the away time started then
+    if (timer && !idleSince) await set({ idleSince: state === 'idle' ? now - IDLE_SECONDS * 1000 : now });
+    return;
+  }
+  await set({ idleSince: null });
+  if (!timer || !idleSince) return;
+  const away = now - idleSince;
+  if (away < idleMinutes * 60000) return;            // short break: keep counting, no question
+  await refreshTimer();
+  const fresh = (await get('timer')).timer;
+  if (!fresh) return;                                 // stopped elsewhere meanwhile
+  const from = Math.max(idleSince, fresh.started_at * 1000);
+  const url = chrome.runtime.getURL(`idle.html?from=${from}&to=${now}`);
+  await chrome.windows.create({ url, type: 'popup', width: 380, height: 560, focused: true });
+}
+
 // ── events ─────────────────────────────────────────────────────────────────
 function ensureAlarm() { chrome.alarms.create('tick', { periodInMinutes: 0.5 }); }
 chrome.runtime.onInstalled.addListener(() => { ensureAlarm(); serial(() => evaluate()); });
 chrome.runtime.onStartup.addListener(() => { ensureAlarm(); serial(() => evaluate()); });
-chrome.alarms.onAlarm.addListener(a => { if (a.name === 'tick') serial(async () => { await evaluate(); await sync(); }); });
+chrome.alarms.onAlarm.addListener(a => { if (a.name === 'tick') serial(async () => { await refreshTimer(); await evaluate(); await sync(); }); });
 chrome.tabs.onActivated.addListener(() => serial(() => evaluate()));
 chrome.tabs.onUpdated.addListener((id, info, tab) => { if (tab.active && (info.url || info.title || info.status === 'complete')) serial(() => evaluate()); });
 chrome.windows.onFocusChanged.addListener(() => serial(() => evaluate()));
-chrome.idle.onStateChanged.addListener(() => serial(() => evaluate()));
+chrome.idle.onStateChanged.addListener(state => serial(async () => { await onIdleChange(state); await evaluate(); }));
 
 // ── popup messages ─────────────────────────────────────────────────────────
 chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   const go = async () => {
     if (msg.type === 'status') {
+      await refreshTimer();
       await evaluate();
-      const s = await get(['auth', 'run', 'totals', 'lastError', 'lastSync', 'taskByLoc']);
+      const s = await get(['auth', 'run', 'totals', 'lastError', 'lastSync', 'taskByLoc', 'timer', 'timerOffset']);
       return { ...s, today: localDate(Date.now()) };
     }
     if (msg.type === 'login') {
@@ -168,7 +206,7 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
     }
     if (msg.type === 'logout') {
       await commit(Date.now()); await sync();
-      await set({ auth: null }); await evaluate('signed_out');
+      await set({ auth: null, timer: null, idleSince: null }); await evaluate('signed_out');
       return { success: true };
     }
     if (msg.type === 'setTask') {
@@ -180,6 +218,7 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
       await evaluate(); await sync();
       return { success: true };
     }
+    if (msg.type === 'timerChanged') { await commit(Date.now()); await refreshTimer(); await evaluate(); await sync(); return get(['timer', 'timerOffset']); }
     if (msg.type === 'ackSession') { const { run } = await get('run'); if (run) { run.newSessionAt = null; await set({ run }); } return { success: true }; }
     if (msg.type === 'syncNow') { await commit(Date.now()); await sync(); return get(['lastError', 'lastSync', 'totals']); }
     return null;

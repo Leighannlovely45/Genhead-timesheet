@@ -33,6 +33,9 @@
   .muted{color:rgba(255,255,255,.4);font-size:12px}
   code{font-family:Consolas,monospace;background:rgba(255,255,255,.1);padding:1px 4px;border-radius:4px;user-select:all}
   .hidden{display:none}
+  .tmclock{font-family:Consolas,'Courier New',monospace;font-size:24px;font-weight:600;color:#03AD8F}
+  #tmBody select,#tmBody input{margin-top:6px}
+  .btn-d{background:rgba(239,68,68,.16);color:#fecaca;border:1px solid rgba(239,68,68,.45)}
   #login .sec>*+*{margin-top:8px}
 </style>
 </head>
@@ -40,6 +43,8 @@
   <div class="hd">
     <div class="brand">gen<span>head</span> <span style="color:rgba(255,255,255,.4);font-weight:400;font-size:12px">Time Tracker</span></div>
     <div class="who" id="who"></div>
+  </div>
+  <div style="padding:0 14px;font-size:10px;color:rgba(255,255,255,.35);text-align:right" id="ver">
   </div>
 
   <!-- Signed out -->
@@ -56,6 +61,10 @@
 
   <!-- Signed in -->
   <div id="main" class="hidden">
+    <div class="sec" id="tmSec">
+      <div class="lbl">Timer · works on any tab</div>
+      <div id="tmBody"><div class="muted">Loading…</div></div>
+    </div>
     <div class="sec">
       <div class="status"><span class="dot" id="dot"></span><span id="statusText">—</span></div>
       <div class="client" id="client">—</div>

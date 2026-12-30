@@ -3,7 +3,7 @@
 // Safe to run repeatedly: it only ADDS missing tables/columns. It never drops,
 // renames or changes existing data. Runs once per SCHEMA_VERSION, then skips.
 
-define('SCHEMA_VERSION', '2026-12-28.1');
+define('SCHEMA_VERSION', '2026-12-30.1');
 
 function ensureSchema($db) {
     static $done = false;
@@ -280,6 +280,11 @@ function ensureSchema($db) {
     // No credentials in plain text: hash old passwords, PINs and the shared Manager/HR passwords, then clear the plain copies.
     // Everyone keeps signing in with what they already know.
     $add('users', 'pin_hash', "VARCHAR(255) NULL");
+    // End-of-day reminders: each person's time zone and when their workday ends
+    $add('users', 'timezone',      "VARCHAR(64) NULL");
+    $add('users', 'day_end',       "VARCHAR(5) NULL");
+    $add('users', 'reminders_on',  "TINYINT(1) NOT NULL DEFAULT 1");
+    $add('users', 'last_reminded', "DATE NULL");
     try {
         if ($hasCol('users', 'password')) {
             $up = $db->prepare("UPDATE users SET password_hash = ?, password = NULL WHERE id = ?");

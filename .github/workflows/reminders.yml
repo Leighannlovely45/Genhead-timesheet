@@ -1,0 +1,66 @@
+name: End-of-day reminders (live)
+
+# Every 30 minutes: asks the live timesheet to remind anyone whose workday just ended
+# (their own time zone, Mon–Fri) with no hours logged today. The reminder goes out through
+# the Notification webhook as event "timesheet_reminder"; GenSuite sends the email.
+# The key lives only on the server (reminders_key.php, made here the first time) and is
+# read over the same SSH login the deploys use, so no extra GitHub secret is needed.
+# Run it by hand with "dry run" to see how many people would be reminded without sending.
+
+on:
+  schedule:
+    - cron: '7,37 * * * *'
+  workflow_dispatch:
+    inputs:
+      dry:
+        description: 'Dry run (count only, send nothing)'
+        type: boolean
+        default: true
+
+concurrency:
+  group: reminders
+  cancel-in-progress: false
+
+jobs:
+  remind:
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 5
+    steps:
+      - name: Set up SSH
+        env:
+          CPANEL_SSH_KEY: ${{ secrets.CPANEL_SSH_KEY }}
+          CPANEL_HOST: ${{ secrets.CPANEL_HOST }}
+          CPANEL_PORT: ${{ secrets.CPANEL_PORT }}
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          echo "$CPANEL_SSH_KEY" > ~/.ssh/id_rsa && chmod 600 ~/.ssh/id_rsa
+          ssh-keyscan -p "${CPANEL_PORT:-22}" "$CPANEL_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+
+      - name: Send reminders
+        env:
+          CPANEL_USER: ${{ secrets.CPANEL_USER }}
+          CPANEL_HOST: ${{ secrets.CPANEL_HOST }}
+          CPANEL_PORT: ${{ secrets.CPANEL_PORT }}
+          PROD_DEPLOY_PATH: ${{ secrets.PROD_DEPLOY_PATH }}
+          PROD_URL: ${{ secrets.PROD_URL }}
+          DRY: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.dry == 'true' && '1' || '' }}
+        run: |
+          set -euo pipefail
+          KEY=$(ssh -i ~/.ssh/id_rsa -p "${CPANEL_PORT:-22}" "$CPANEL_USER@$CPANEL_HOST" bash -s -- "$PROD_DEPLOY_PATH" <<'SH'
+          set -e
+          cd "$1"
+          if [ ! -s reminders_key.php ]; then
+            umask 077
+            printf "<?php return '%s';\n" "$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')" > reminders_key.php
+          fi
+          sed -n "s/.*'\([0-9a-f]\{24,\}\)'.*/\1/p" reminders_key.php
+          SH
+          )
+          [ -n "$KEY" ] || { echo "::error::Could not read the reminder key on the server"; exit 1; }
+          echo "::add-mask::$KEY"
+          U="${PROD_URL%/}/api.php?action=run_reminders${DRY:+&dry=1}"
+          code=$(curl -sS -m 60 -o out.json -w '%{http_code}' -X POST -H "X-Reminder-Key: $KEY" "$U")
+          cat out.json; echo
+          if [ "$code" = "401" ]; then echo "::notice::Live doesn't have reminders yet (deploy it first). Nothing sent."; exit 0; fi
+          grep -q '"success":true' out.json || { echo "::error::Reminder run failed (HTTP $code)"; exit 1; }

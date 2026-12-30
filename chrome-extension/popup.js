@@ -13,10 +13,13 @@ const REASONS = {
   locked: 'Paused — computer locked',
   chrome_not_focused: 'Paused — Chrome is in the background',
   not_in_subaccount: 'Not in a client sub-account',
-  agency_account: "Paused — Genhead's own account isn't client time"
+  agency_account: "Paused — Genhead's own account isn't client time",
+  timer_running: 'Automatic tracking is paused while your timer runs'
 };
+const esc2 = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+$('ver').textContent = 'Version ' + chrome.runtime.getManifest().version;
 
-let status = null, ctx = null, ticker = null;
+let status = null, ctx = null, ticker = null, tmTicker = null, tmOpts = null, tmPick = { client: '', task: '', note: '' }, tmSwitching = false;
 
 async function api(action, { method = 'GET', body, query = '' } = {}) {
   const r = await fetch(`${API}?action=${action}${query}`, {
@@ -46,6 +49,8 @@ async function render() {
   const run = status.run || {};
   $('dot').className = 'dot' + (run.active ? ' on' : '');
   $('statusText').textContent = REASONS[run.reason] || (run.active ? 'Tracking' : 'Paused');
+  const timerOn = run.reason === 'timer_running';
+  ['client', 'timer', 'timerSub'].forEach(id => { $(id).style.display = timerOn ? 'none' : ''; });
 
   // What's on screen: the sub-account being tracked, or the last one
   const loc = (run.active || ['idle', 'locked', 'chrome_not_focused'].includes(run.reason)) ? (run.loc || null) : null;
@@ -56,6 +61,7 @@ async function render() {
     ctx = await api('ext_context', { query: `&date=${status.today}` });
   }
   const linked = ctx && ctx.client;
+  await renderTimer(linked ? String(ctx.client.id) : '');
   $('client').textContent = loc ? (linked ? ctx.client.name : (run.label || 'Unlinked sub-account')) : '—';
 
   // live timer
@@ -130,6 +136,60 @@ async function render() {
       `<div class="total"><span>Total today</span><span class="h">${fmtH(total)}</span></div>`;
   }
   $('syncInfo').textContent = status.lastSync ? `Last saved ${new Date(status.lastSync).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}` : '';
+}
+
+// ── Timer (the same one as on the timesheet page; kept on the server) ──
+async function renderTimer(defaultClient) {
+  try { tmOpts = await api('timer_options', { query: `&t=${Date.now()}` }); } catch (e) { tmOpts = null; }
+  const body = $('tmBody'); clearInterval(tmTicker);
+  if (!tmOpts || !tmOpts.success) { body.innerHTML = '<div class="muted">The timer could not load.</div>'; return; }
+  const run = tmOpts.running;
+  const offset = tmOpts.now * 1000 - Date.now();
+  const clients = tmOpts.clients || [], tasks = tmOpts.tasks || [];
+  if (!tmPick.client) tmPick.client = run ? String(run.client_id) : defaultClient;
+  const pickers = () => {
+    const ts = tasks.filter(t => String(t.client_id) === tmPick.client);
+    return `<select id="tmClient"><option value="">Pick a client…</option>${clients.map(c => `<option value="${c.id}"${String(c.id) === tmPick.client ? ' selected' : ''}>${esc2(c.name)}</option>`).join('')}</select>
+      <select id="tmTask"><option value="">No task (general work)</option>${ts.map(t => `<option value="${t.id}"${String(t.id) === tmPick.task ? ' selected' : ''}>${esc2(t.project_name)} · ${esc2(t.title)}</option>`).join('')}</select>
+      <input id="tmNote" maxlength="255" placeholder="Note, e.g. Meta ads review" value="${esc2(tmPick.note)}">`;
+  };
+  if (run && !tmSwitching) {
+    body.innerHTML = `<div class="tmclock" id="tmClock">0:00:00</div>
+      <div class="sub">${esc2(run.client_name || '')}${run.task_title ? ' · ' + esc2(run.task_title) : ''}${run.note ? ' · ' + esc2(run.note) : ''}</div>
+      <div class="row" style="margin-top:8px"><button class="btn btn-p" id="tmStop">Stop</button><button class="btn btn-o" id="tmSwitch">Switch</button><button class="btn btn-d" id="tmDiscard">Discard</button></div>
+      <div class="sub" id="tmMsg" style="margin-top:6px"></div>`;
+    const tick = () => { $('tmClock').textContent = fmtClock((Date.now() + offset) / 1000 - run.started_at); };
+    tick(); tmTicker = setInterval(tick, 1000);
+    $('tmStop').onclick = () => tmAct('timer_stop', {}, 'Stopped');
+    $('tmDiscard').onclick = () => { if (confirm('Stop the timer without adding its time to your timesheet?')) tmAct('timer_discard', {}, 'Discarded'); };
+    $('tmSwitch').onclick = () => { tmSwitching = true; tmPick.task = ''; tmPick.note = ''; renderTimer(defaultClient); };
+  } else {
+    body.innerHTML = `${run ? '<div class="sub">Switch to:</div>' : ''}${pickers()}
+      <div class="row" style="margin-top:8px"><button class="btn btn-p" id="tmStart">${run ? 'Switch timer' : 'Start timer'}</button>${run ? '<button class="btn btn-o" id="tmCancel">Cancel</button>' : ''}</div>
+      <div class="sub" id="tmMsg" style="margin-top:6px">${run ? '' : 'Track anything: calls, Meta, Docs, another computer. Stopping adds it to your timesheet.'}</div>`;
+    $('tmClient').onchange = () => { tmPick.client = $('tmClient').value; tmPick.task = ''; renderTimer(defaultClient); };
+    $('tmTask').onchange = () => { tmPick.task = $('tmTask').value; };
+    $('tmNote').oninput = () => { tmPick.note = $('tmNote').value; };
+    $('tmStart').onclick = () => {
+      if (!tmPick.client) { $('tmMsg').textContent = 'Pick a client first.'; return; }
+      tmAct('timer_start', { client_id: Number(tmPick.client), task_id: Number(tmPick.task) || 0, note: tmPick.note.trim() }, run ? 'Switched' : 'Started');
+    };
+    if ($('tmCancel')) $('tmCancel').onclick = () => { tmSwitching = false; renderTimer(defaultClient); };
+  }
+}
+async function tmAct(action, body, verb) {
+  $('tmMsg').textContent = 'Saving…';
+  let r = await api(action, { method: 'POST', body: { ...body, source: 'extension' } });
+  if (r && !r.success && r.needs_confirm) {
+    if (!confirm(`${r.error} Add all ${r.hours} hours to your timesheet?`)) { $('tmMsg').textContent = 'Nothing changed. Use Discard if it was left on by mistake.'; return; }
+    r = await api(action, { method: 'POST', body: { ...body, confirm_long: 1, source: 'extension' } });
+  }
+  if (!r || !r.success) { $('tmMsg').textContent = (r && r.error) || "That didn't save."; return; }
+  tmSwitching = false; tmPick = { client: '', task: '', note: '' };
+  await send({ type: 'timerChanged' });
+  await render();
+  const added = Number(r.recorded_hours) || 0;
+  if ($('tmMsg')) $('tmMsg').textContent = added > 0 ? `${verb}. ${fmtH(added)} added to your timesheet.` : `${verb}.`;
 }
 
 $('signin').onclick = async () => {

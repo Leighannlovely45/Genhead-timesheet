@@ -71,6 +71,14 @@ div[id$="-modal"][style*="position:fixed"] > div{max-height:none!important;margi
 .nt-bell:hover{background:rgba(255,255,255,.16)}
 .mt-pill{background:rgba(3,173,143,.18);border:1px solid rgba(3,173,143,.55);color:#5eead4;border-radius:999px;padding:.22rem .7rem;font-size:.74rem;cursor:pointer;white-space:nowrap}
 .mt-pill:hover{background:rgba(3,173,143,.3)}
+.tm-pill{background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.25);color:#fff;border-radius:999px;padding:.22rem .75rem;font-size:.76rem;cursor:pointer;white-space:nowrap;max-width:260px;overflow:hidden;text-overflow:ellipsis}
+.tm-pill.on{background:rgba(3,173,143,.22);border-color:rgba(3,173,143,.7);color:#5eead4;font-variant-numeric:tabular-nums}
+.tm-panel{position:absolute;right:0;top:calc(100% + 8px);width:min(340px,92vw);background:var(--bg,#fff);color:var(--dark);border:1px solid var(--border);border-radius:12px;box-shadow:0 18px 50px rgba(0,0,0,.3);z-index:500;padding:.9rem}
+.tm-panel label{display:block;font-size:.72rem;font-weight:600;color:var(--mid);margin:.55rem 0 .25rem}
+.tm-panel select,.tm-panel input{width:100%;box-sizing:border-box;padding:.45rem .55rem;border:1px solid var(--border);border-radius:7px;background:var(--hover);color:var(--dark);font-size:.84rem}
+.tm-clock{font-size:1.6rem;font-weight:700;color:var(--teal);font-variant-numeric:tabular-nums}
+.tm-err{color:#ef4444;font-size:.78rem;margin-top:.45rem}
+@media (max-width:640px){.tm-panel{position:fixed;left:8px;right:8px;top:58px;width:auto}.tm-pill{max-width:150px}}
 .nt-pop .nt-join{margin-top:.5rem;display:flex;gap:.4rem}
 .nt-pop .nt-join button{font-size:.74rem;padding:.25rem .7rem;border-radius:6px;border:none;cursor:pointer}
 .mt-person{display:flex;align-items:center;gap:.5rem;padding:.35rem .25rem;font-size:.84rem;color:var(--dark);cursor:pointer}
@@ -466,6 +474,10 @@ div[id$="-modal"][style*="position:fixed"] > div{max-height:none!important;margi
     <div class="brand">gen<span>head</span> <span style="font-size:.72rem;font-weight:400;color:rgba(255,255,255,.35);letter-spacing:.5px;margin-left:.25rem">Timesheet</span></div>
     <div class="topbar-right">
       <button id="mt-pill" class="mt-pill" style="display:none" onclick="openMeetModal({})"></button>
+      <div style="position:relative">
+        <button id="tm-pill" class="tm-pill" onclick="tmToggle(event)" title="Timer: track time on anything, on any device">&#9201; Start timer</button>
+        <div id="tm-panel" class="tm-panel" style="display:none" onclick="event.stopPropagation()"></div>
+      </div>
       <div style="position:relative">
         <button id="nt-bell" class="nt-bell" onclick="toggleNotifPanel(event)" title="Notifications" aria-label="Notifications">&#128276;<span id="nt-count" class="nt-count" style="display:none"></span></button>
         <div id="nt-panel" class="nt-panel" style="display:none"></div>
@@ -1149,11 +1161,121 @@ async function changePeriod(){
 }
 async function renderApp(){
   if(!cur)return;
+  tmStartPolling();
   if(cur.role==="manager"||cur.role==="hr"||cur.role==="admin"){await loadDashData();renderDash();return;}
   const uid=cur._vid||cur.id;
   if(!PROJECTS.length) await loadProjectsList();
   if(!gd(uid,pidx).loaded) await loadDraft(uid,pidx);
   renderTS(uid);
+}
+
+// ── TIMER (one per person, kept on the server; same one as the Chrome extension) ──
+let _tm={state:null,opts:null,tick:null,poll:null,offset:0,err:""};
+const tmFmt=s=>{s=Math.max(0,Math.floor(s));return `${Math.floor(s/3600)}:${String(Math.floor(s%3600/60)).padStart(2,"0")}:${String(s%60).padStart(2,"0")}`;};
+const tmHrs=h=>{h=Number(h)||0;return h>=1?`${h.toFixed(2)} h`:`${Math.round(h*60)} min`;};
+async function tmCall(action,body){
+  const opt=body?{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({...body,source:"web"})}:{};
+  const r=await fetch(`${API_BASE}?action=${action}${body?"":"&t="+Date.now()}`,opt);
+  return r.json();
+}
+function tmApply(r){
+  if(!r||r.now==null)return;
+  _tm.state=r;_tm.offset=r.now*1000-Date.now();   // server clock, so two devices agree
+  tmPaint();
+}
+function tmElapsed(){const run=_tm.state&&_tm.state.running;return run?((Date.now()+_tm.offset)/1000-run.started_at):0;}
+function tmPaint(){
+  const pill=document.getElementById("tm-pill");if(!pill)return;
+  const run=_tm.state&&_tm.state.running;
+  clearInterval(_tm.tick);_tm.tick=null;
+  if(run){
+    pill.classList.add("on");
+    const paint=()=>{pill.textContent=`⏱ ${tmFmt(tmElapsed())} · ${run.client_name||"Timer"}`;const c=document.getElementById("tm-clock");if(c)c.textContent=tmFmt(tmElapsed());};
+    paint();_tm.tick=setInterval(paint,1000);
+  }else{pill.classList.remove("on");pill.textContent="⏱ Start timer";}
+}
+async function tmRefresh(){try{tmApply(await tmCall("timer_status"));}catch(e){}}
+function tmStartPolling(){
+  if(_tm.poll)return;
+  tmRefresh();
+  _tm.poll=setInterval(()=>{if(!document.hidden)tmRefresh();},30000);
+  document.addEventListener("visibilitychange",()=>{if(!document.hidden)tmRefresh();});
+  document.addEventListener("click",()=>{const p=document.getElementById("tm-panel");if(p)p.style.display="none";});
+}
+async function tmToggle(ev){
+  if(ev)ev.stopPropagation();
+  const p=document.getElementById("tm-panel");
+  if(p.style.display!=="none"){p.style.display="none";return;}
+  p.innerHTML='<div style="font-size:.8rem;color:var(--mid)">Loading…</div>';p.style.display="block";
+  try{_tm.opts=await tmCall("timer_options");tmApply(_tm.opts);}catch(e){p.innerHTML='<div class="tm-err">Couldn\'t load the timer.</div>';return;}
+  _tm.err="";tmRenderPanel();
+}
+function tmRenderPanel(){
+  const p=document.getElementById("tm-panel");if(!p||!_tm.opts)return;
+  const run=_tm.state&&_tm.state.running;
+  const clients=_tm.opts.clients||[], tasks=_tm.opts.tasks||[];
+  const selC=run?String(run.client_id):(_tm.pickClient||"");
+  const cOpts=`<option value="">Pick a client…</option>`+clients.map(c=>`<option value="${c.id}"${String(c.id)===selC?" selected":""}>${escHtml(c.name)}</option>`).join("");
+  const myTasks=tasks.filter(t=>String(t.client_id)===selC);
+  const selT=run?String(run.task_id||""):(_tm.pickTask||"");
+  const tOpts=`<option value="">No task (general work)</option>`+myTasks.map(t=>`<option value="${t.id}"${String(t.id)===selT?" selected":""}>${escHtml(t.project_name)} · ${escHtml(t.title)}</option>`).join("");
+  p.innerHTML=`
+    ${run?`<div style="display:flex;justify-content:space-between;align-items:baseline"><div class="tm-clock" id="tm-clock">${tmFmt(tmElapsed())}</div>
+      <div style="font-size:.72rem;color:var(--mid)">since ${new Date(run.started_at*1000).toLocaleTimeString([], {hour:"numeric",minute:"2-digit"})}${run.source==="extension"?" · started in the extension":""}</div></div>`
+      :`<div style="font-weight:700;color:var(--dark)">Start a timer</div><div style="font-size:.74rem;color:var(--mid)">Runs on any tab or device. Stopping it adds the time to your timesheet.</div>`}
+    <label>Client</label><select id="tm-client" onchange="_tm.pickClient=this.value;_tm.pickTask='';tmRenderPanel()">${cOpts}</select>
+    <label>Task</label><select id="tm-task" onchange="_tm.pickTask=this.value">${tOpts}</select>
+    <label>Note <span style="font-weight:400">(what you're doing)</span></label><input id="tm-note" maxlength="255" value="${escHtml(run?run.note||"":_tm.pickNote||"")}" placeholder="e.g. Meta ads review call" oninput="_tm.pickNote=this.value">
+    ${_tm.err?`<div class="tm-err">${escHtml(_tm.err)}</div>`:""}
+    <div style="display:flex;gap:.45rem;margin-top:.8rem;flex-wrap:wrap">
+      ${run?`<button class="btn btn-primary" style="flex:1" onclick="tmStop()">Stop &amp; add to timesheet</button>
+             <button class="btn btn-outline" onclick="tmStart(true)" title="Save what ran so far and start timing the client/task above">Switch</button>
+             <button class="btn btn-outline" style="color:#ef4444;border-color:#ef444455" onclick="tmDiscard()" title="Stop without adding the time">Discard</button>`
+          :`<button class="btn btn-primary" style="flex:1" onclick="tmStart(false)">Start</button>`}
+    </div>
+    <div style="font-size:.72rem;color:var(--mid);margin-top:.55rem">Today so far: <b>${tmHrs(_tm.state&&_tm.state.today_hours)}</b> on your timesheet</div>`;
+  if(run)tmPaint();
+}
+async function tmAfterRecord(r,verb){
+  if(r&&r.recorded_hours>0){
+    showToast(`${verb}: ${tmHrs(r.recorded_hours)} added to your timesheet.`);
+    // Show the new time on the open timesheet (save anything pending first so nothing typed is lost)
+    try{
+      if(_autoSaveTimer){clearTimeout(_autoSaveTimer);_autoSaveTimer=null;const od=gd(cur.id,pidx);if(od.loaded&&!od.submitted)await saveTimesheet(cur.id,pidx,false);}
+      const d=gd(cur.id,pidx);d.loaded=false;await renderApp();
+    }catch(e){}
+  }
+}
+async function tmStart(isSwitch){
+  const cid=document.getElementById("tm-client").value, tid=document.getElementById("tm-task").value, note=document.getElementById("tm-note").value.trim();
+  if(!cid){_tm.err="Pick a client first.";tmRenderPanel();return;}
+  let r=await tmCall("timer_start",{client_id:+cid,task_id:tid?+tid:0,note});
+  if(!r.success&&r.needs_confirm){
+    if(!(await uiConfirm(`Your current timer has run ${r.hours} hours. Add all of it to your timesheet before switching?`,{title:"Long timer",ok:"Add it all"}))){_tm.err="Stop or discard the running timer first.";tmRenderPanel();return;}
+    r=await tmCall("timer_start",{client_id:+cid,task_id:tid?+tid:0,note,confirm_long:1});
+  }
+  if(!r.success){_tm.err=r.error||"The timer didn't start.";tmApply(r);tmRenderPanel();return;}
+  _tm.err="";_tm.pickNote="";tmApply(r);
+  document.getElementById("tm-panel").style.display="none";
+  showToast(isSwitch?"Switched. The new timer is running.":"Timer started.");
+  await tmAfterRecord(r,"Switched");
+}
+async function tmStop(){
+  let r=await tmCall("timer_stop",{});
+  if(!r.success&&r.needs_confirm){
+    if(!(await uiConfirm(`This timer ran ${r.hours} hours. Was it left on by mistake? Add all of it, or cancel and use Discard.`,{title:"Long timer",ok:"Add it all"})))return;
+    r=await tmCall("timer_stop",{confirm_long:1});
+  }
+  if(!r.success){_tm.err=r.error||"The timer didn't stop.";tmApply(r);tmRenderPanel();return;}
+  _tm.err="";tmApply(r);document.getElementById("tm-panel").style.display="none";
+  if(!(r.recorded_hours>0))showToast("Timer stopped (under a minute, nothing added).");
+  await tmAfterRecord(r,"Stopped");
+}
+async function tmDiscard(){
+  if(!(await uiConfirm("Stop the timer without adding its time to your timesheet?",{title:"Discard timer",ok:"Discard",danger:true})))return;
+  const r=await tmCall("timer_discard",{});
+  tmApply(r);document.getElementById("tm-panel").style.display="none";
+  if(r.success)showToast(`Timer discarded (${tmHrs(r.discarded_hours)} not added).`);
 }
 
 // ── TEAM + SETTINGS (what's returned depends on who's signed in) ───────────
@@ -1862,6 +1984,14 @@ function renderDash(){
           <label style="font-size:.8rem;font-weight:600;color:var(--mid);display:block;margin-bottom:.3rem">Pay Rate ($/hr)</label>
           <input id="member-modal-rate" type="number" placeholder="0.00" min="0" step="0.01" style="width:100%;background:var(--hover);border:1px solid var(--border);border-radius:8px;padding:.55rem .75rem;color:var(--dark);font-size:.85rem;box-sizing:border-box">
         </div>
+        <div style="margin-bottom:.85rem">
+          <label style="font-size:.8rem;font-weight:600;color:var(--mid);display:block;margin-bottom:.3rem">Workday ends (their time) · reminder if no hours logged</label>
+          <div style="display:flex;gap:.5rem">
+            <select id="member-modal-tz" style="flex:2;background:var(--hover);border:1px solid var(--border);border-radius:8px;padding:.5rem .6rem;color:var(--dark);font-size:.85rem"></select>
+            <input id="member-modal-dayend" type="time" value="17:00" style="flex:1;background:var(--hover);border:1px solid var(--border);border-radius:8px;padding:.5rem .6rem;color:var(--dark);font-size:.85rem">
+          </div>
+          <label style="display:flex;align-items:center;gap:.45rem;margin-top:.45rem;font-size:.8rem;color:var(--dark);cursor:pointer"><input type="checkbox" id="member-modal-remind" checked> Send an end-of-day reminder (Mon–Fri) when no hours are logged</label>
+        </div>
         <div style="display:flex;gap:.6rem;justify-content:flex-end">
           <button class="btn btn-outline" onclick="closeMemberModal()">Cancel</button>
           <button class="btn btn-primary" onclick="saveMember()">Save</button>
@@ -2021,6 +2151,14 @@ function renderDash(){
         </div>
         <button class="btn btn-primary" onclick="saveSettingsOT()">Save Overtime Rules</button>
         <div id="set-ot-status" style="font-size:.8rem;color:var(--mid);margin-top:.6rem"></div>
+        <div style="margin-top:1.1rem;border-top:1px solid var(--border);padding-top:1rem">
+          <label style="font-size:.8rem;font-weight:600;color:var(--mid);display:block;margin-bottom:.3rem;text-transform:uppercase;letter-spacing:.05em">Timer: ask about away time after (minutes)</label>
+          <div style="display:flex;gap:.5rem;align-items:center">
+            <input id="set-idle-min" type="number" min="3" max="120" value="10" style="width:110px;background:var(--hover);border:1px solid var(--border);border-radius:8px;padding:.55rem .75rem;color:var(--dark)">
+            <button class="btn btn-outline" onclick="saveSettingsIdle()">Save</button>
+          </div>
+          <div style="font-size:.76rem;color:var(--mid);margin-top:.35rem">When the Chrome extension sees no typing or clicking this long while a timer runs, it asks on return: keep the time, discard it, or move it to something else (like a meeting).</div>
+        </div>
       </div>
 
       <!-- HR Settings -->
@@ -5251,6 +5389,7 @@ function csvQ(v){let t=String(v==null?"":v);if(/^[=+\-@\t\r]/.test(t))t="'"+t;re
 
 // ── SETTINGS ──────────────────────────────────────────────────────────────
 function renderSettings(){
+  {const el=document.getElementById("set-idle-min");if(el)el.value=(appSettings&&appSettings.idle_prompt_minutes)||"10";}
   // Populate OT fields from app settings
   const threshold=document.getElementById("set-ot-threshold");
   const multiplier=document.getElementById("set-ot-multiplier");
@@ -5328,6 +5467,13 @@ async function saveSettingsOT(){
   }catch(e){alert("Error: "+e.message);}
 }
 
+async function saveSettingsIdle(){
+  const v=parseInt(document.getElementById("set-idle-min").value,10);
+  if(!(v>=3&&v<=120)){alert("Enter between 3 and 120 minutes.");return;}
+  const r=await api({action:"update_settings",idle_prompt_minutes:String(v)}).catch(()=>null);
+  if(r&&r.success){appSettings.idle_prompt_minutes=String(v);showToast(`The extension will ask after ${v} minutes away.`);}else alert("That didn't save.");
+}
+
 async function saveSettingsSecret(){
   const secret=document.getElementById("set-secret").value.trim();
   if(!secret){alert("Enter a webhook secret.");return;}
@@ -5349,6 +5495,7 @@ function showAddMemberModal(){
   document.getElementById("member-modal-role").value="employee";
   document.getElementById("member-modal-rate").value="";
   document.getElementById("member-modal-title").textContent="Add Team Member";
+  fillMemberReminder(null);
   document.getElementById("member-modal-pw-row").style.display="";
   const canSeePay=(cur.role==="admin"||cur.role==="hr");
   document.getElementById("member-modal-rate-row").style.display=canSeePay?"":"none";
@@ -5375,6 +5522,7 @@ function editMember(uid){
     document.getElementById("member-modal-rate").value=d.rate||e.rate||"";
   }
   document.getElementById("member-modal-title").textContent="Edit "+e.name;
+  fillMemberReminder(e);
   toggleMemberModalFields();
   document.getElementById("member-modal-role").onchange=toggleMemberModalFields;
   memberModalRoleRules();
@@ -5382,6 +5530,20 @@ function editMember(uid){
   if(m) m.style.display="flex";
 }
 
+// Time zones people at Genhead work in (plus whatever a person already has)
+const TZ_CHOICES=[["America/New_York","Eastern (New York)"],["America/Chicago","Central (Chicago)"],["America/Denver","Mountain (Denver)"],["America/Phoenix","Arizona"],["America/Los_Angeles","Pacific (Los Angeles)"],["America/Bogota","Colombia (Bogotá)"],["America/Mexico_City","Mexico City"],["America/Sao_Paulo","Brazil (São Paulo)"],["Europe/London","UK (London)"],["Asia/Manila","Philippines (Manila)"],["Asia/Kolkata","India (Kolkata)"],["Asia/Karachi","Pakistan (Karachi)"]];
+function fillMemberReminder(e){
+  const sel=document.getElementById("member-modal-tz");
+  const tz=(e&&e.timezone)||"America/Chicago";
+  const list=TZ_CHOICES.some(([v])=>v===tz)?TZ_CHOICES:[[tz,tz],...TZ_CHOICES];
+  sel.innerHTML=list.map(([v,l])=>`<option value="${escHtml(v)}"${v===tz?" selected":""}>${escHtml(l)}</option>`).join("");
+  document.getElementById("member-modal-dayend").value=(e&&e.day_end)||"17:00";
+  document.getElementById("member-modal-remind").checked=!e||String(e.reminders_on??"1")!=="0";
+}
+function memberReminderFields(){
+  return {timezone:document.getElementById("member-modal-tz").value,day_end:document.getElementById("member-modal-dayend").value||"17:00",
+    reminders_on:document.getElementById("member-modal-remind").checked?1:0};
+}
 function toggleMemberModalFields(){
   // Password shown for all roles now — nothing to toggle
 }
@@ -5419,7 +5581,7 @@ async function saveMember(){
     let r;
     if(id){
       // Update existing
-      const p={action:"update_employee",id,name,role,email};
+      const p={action:"update_employee",id,name,role,email,...memberReminderFields()};
       if(pin)          p.pin=pin;
       if(pw)           p.pw=pw;
       if(rateVal!=="") p.rate=parseFloat(rateVal)||0;
@@ -5427,7 +5589,7 @@ async function saveMember(){
       if(r.success&&rateVal!==""){const emp=EMPS.find(e=>e.id===id);if(emp)emp._rate=parseFloat(rateVal)||0;gd(id,pidx).rate=rateVal;}
       if(r.success){
         const emp=EMPS.find(e=>e.id===id);
-        if(emp){emp.name=name;emp.role=role;emp.email=email;if(pin)emp.pin_set=true;if(pw)emp.password_set=true;if(rateVal!=="")emp.rate=parseFloat(rateVal)||0;}
+        if(emp){Object.assign(emp,memberReminderFields());emp.name=name;emp.role=role;emp.email=email;if(pin)emp.pin_set=true;if(pw)emp.password_set=true;if(rateVal!=="")emp.rate=parseFloat(rateVal)||0;}
         showToast("Member updated.");
       }
     } else {
@@ -5437,7 +5599,7 @@ async function saveMember(){
       if(pw) p.pw=pw;
       r=await apiGet(p);
       if(r.success){
-        if(rateVal!==""&&r.id) await apiGet({action:"update_employee",id:r.id,rate:parseFloat(rateVal)||0});
+        if(r.id) await apiGet({action:"update_employee",id:r.id,...memberReminderFields(),...(rateVal!==""?{rate:parseFloat(rateVal)||0}:{})});
         EMPS.push({id:r.id,name,email,role,active:true,status:"active",pin_set:false,password_set:!!pw,rate:rateVal!==""?parseFloat(rateVal)||0:null});
       }
       if(r.success){

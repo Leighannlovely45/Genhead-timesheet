@@ -1,11 +1,11 @@
-# Genhead Time Tracker — v2.1
+# Genhead Time Tracker — v2.2
 
 Tracks the time you spend inside GenSuite client sub-accounts and adds it to your
 Genhead timesheet automatically.
 
 ## Install (2 minutes)
 
-1. Unzip `genhead-time-tracker-v2.1.zip` into a folder you'll keep, e.g. `Documents\Genhead Time Tracker`.
+1. Unzip `genhead-time-tracker-v2.2.zip` into a folder you'll keep, e.g. `Documents\Genhead Time Tracker`.
    Don't delete this folder later — Chrome runs the tracker from it.
 2. In Chrome go to `chrome://extensions` and turn on **Developer mode** (top right).
 3. If you see an older **Genhead Time Tracker**, click **Remove** on it.
@@ -14,7 +14,20 @@ Genhead timesheet automatically.
 6. Click the tracker icon and sign in with your **Genhead email and timesheet password**
    (the same password you use at timesheet.genhead.com).
 
-## How it works
+## The timer (new in 2.2)
+
+- Open the tracker and pick a **client**, optionally a **task** and a short **note**, then **Start timer**.
+  It runs on any tab or app — calls, Meta Ads, Docs, your second computer — not just GenSuite.
+- It's the same timer as the **⏱** button on the timesheet page. Start it in one place and
+  stop it in another, even from your phone. There's only ever one running, so nothing double-counts.
+- **Stop** adds the time to your timesheet: one line per client + task + day, with your notes.
+  **Switch** saves what ran so far and starts timing something else. **Discard** stops without adding.
+- While the timer runs, automatic GenSuite tracking pauses (so the same minutes aren't counted twice).
+- **Away from the computer?** If there's no typing or clicking for 10 minutes (Admins can change this),
+  a window asks when you're back: **keep** the time, **discard** it, or **move** it to something else.
+- A timer that ran over 12 hours asks before adding, in case it was left on by mistake.
+
+## Automatic tracking
 
 - Open any client sub-account in GenSuite (`app.genhead.com` or `app.gohighlevel.com`) and
   the timer starts. Genhead's own agency account isn't counted.
@@ -33,7 +46,7 @@ Genhead timesheet automatically.
 
 | Badge | Meaning |
 | --- | --- |
-| green ● | Tracking |
+| green ● | Tracking automatically |
 | none | Paused / not in a client sub-account |
 | orange ! | Signed out — open the tracker and sign in |
 | red ! | Something needs attention (e.g. timesheet already submitted) — open the tracker |
