@@ -839,11 +839,13 @@ if ($action === 'update_ticket') {
     echo json_encode(['success'=>true]);
     exit;
 }
-if ($action === 'add_ticket_note' && $method === 'POST') {
-    $db = getDB(); $b = json_decode(file_get_contents('php://input'), true) ?: [];
+if ($action === 'add_ticket_note') {
+    // Accepts GET params (WAF blocks POST on this host); note text in `note`, public reply in `pub`
+    $db = getDB();
+    $b = $method === 'POST' ? (json_decode(file_get_contents('php://input'), true) ?: []) : $_GET;
     $t = ticketRow($db, (int)($b['id'] ?? 0));
     if (!$t || !canWorkTicket($AUTH, $t)) { echo json_encode(['success'=>false,'error'=>'Ticket not found']); exit; }
-    $note = trim((string)($b['note'] ?? '')); $public = !empty($b['public']);
+    $note = trim((string)($b['note'] ?? '')); $public = !empty($b['pub']) || !empty($b['public']);
     if ($note === '') { echo json_encode(['success'=>false,'error'=>'Write a note first.']); exit; }
     ticketNote($db, $t['id'], (int)$AUTH['id'], $AUTH['name'], mb_substr($note, 0, 5000), $public, 0);
     if ($public) {

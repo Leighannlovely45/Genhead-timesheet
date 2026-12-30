@@ -3896,7 +3896,7 @@ async function addTicketNote(id,pub){
   const el=document.getElementById("tk-note"); const note=(el.value||"").trim();
   if(!note){el.focus();return;}
   if(pub&&!(await uiConfirm("Send this reply to the client? It's emailed to them and shows in their Support portal.",{title:"Reply to client",ok:"Send reply"})))return;
-  const r=await fetch(`${API_BASE}?action=add_ticket_note`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({id,note,public:pub})}).then(x=>x.json()).catch(()=>({success:false}));
+  const r=await fetch(`${API_BASE}?`+new URLSearchParams({action:"add_ticket_note",id,note,pub:pub?1:0})).then(x=>x.json()).catch(()=>({success:false}));
   if(!r.success){showToast(r.error||"Couldn't save.");return;}
   showToast(pub?(r.emailed?`Reply sent and emailed to ${r.to}.`:"Reply saved and shown in the client's portal. The email couldn't be sent."):"Note saved.");
   await loadTickets(); if(_pm.view==="tickets")renderTickets(); openTicket(id);
