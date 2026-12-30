@@ -4528,7 +4528,7 @@ function pmCardMenu(ev,pid){
 // Templates
 async function saveAsTemplate(pid){
   const p=_pm.projects.find(x=>x.id===pid)||{};
-  const name=prompt("Name this template (its tasks, estimates, dates and owners are copied):",p.name||""); if(name===null) return;
+  const name=await uiPrompt("Name this template (its tasks, estimates, dates and owners are copied):",p.name||""); if(name===null) return;
   const r=await api({action:"save_template",project_id:pid,name,assign:"same"});
   showToast(r.ok?`Template saved with ${r.tasks} task${r.tasks===1?"":"s"}. Use it from 📋 From template.`:(r.error||"Couldn't save it."));
 }
@@ -4727,18 +4727,29 @@ function atTimeline(list){
     <div style="font-size:.72rem;color:var(--mid);margin-top:.4rem">Bars run from start to due date (one day if only one is set). Red = overdue, faded green = done. The line is today.${list.length>dated.length?` ${list.length-dated.length} task${list.length-dated.length===1?'':'s'} without dates not shown.`:''}</div>`;
 }
 async function atSaveFilter(){
-  const name=prompt("Name this filter (e.g. \"Overdue for Acme\"):",""); if(!name) return;
+  const name=await uiPrompt("Name this filter (e.g. \"Overdue for Acme\"):",""); if(!name) return;
   const r=await api({action:"save_filter",name,filters:{..._at.f,view:_at.view}});
   if(r.ok){showToast("Filter saved.");_pmAllTasks();}else showToast(r.error||"Couldn't save it.");
 }
 function atLoadSaved(id){const x=_at.saved.find(s=>String(s.id)===String(id)); if(!x) return; const f=JSON.parse(x.filters||"{}"); if(f.view){_at.view=f.view;delete f.view;} _at.f={..._at.f,...f}; atRender();}
 async function atDeleteSaved(){
-  const names=_at.saved.map(x=>x.name).join(", "); const name=prompt(`Delete which saved filter? (${names})`,""); if(!name) return;
+  const names=_at.saved.map(x=>x.name).join(", "); const name=await uiPrompt(`Delete which saved filter? (${names})`,""); if(!name) return;
   const x=_at.saved.find(s=>s.name.toLowerCase()===name.toLowerCase().trim()); if(!x){showToast("No filter with that name.");return;}
   await api({action:"delete_filter",id:x.id}); _pmAllTasks();
 }
 
 // ── TIME OFF (everyone requests; Managers/HR/Admin approve in Workload) ──
+function uiPrompt(msg,val){return new Promise(res=>{
+  const m=_modal("ui-prompt",`<div style="font-size:.88rem;font-weight:600;margin-bottom:.5rem">${escHtml(msg)}</div>
+    <input id="ui-prompt-in" style="width:100%;background:var(--hover);border:1px solid var(--border);border-radius:8px;padding:.5rem .6rem;color:var(--dark);font-size:.88rem;box-sizing:border-box">
+    <div style="text-align:right;margin-top:.8rem"><button class="btn btn-outline" id="ui-prompt-no">Cancel</button> <button class="btn btn-primary" id="ui-prompt-ok">OK</button></div>`,440);
+  const i=document.getElementById("ui-prompt-in"); i.value=val||""; setTimeout(()=>{i.focus();i.select();},30);
+  const done=v=>{m.remove();res(v);};
+  document.getElementById("ui-prompt-ok").onclick=()=>done(i.value);
+  document.getElementById("ui-prompt-no").onclick=()=>done(null);
+  m.onclick=e=>{if(e.target===m)done(null);};
+  i.onkeydown=e=>{if(e.key==="Enter")done(i.value);if(e.key==="Escape")done(null);};
+});}
 function _modal(id,html,width){
   let m=document.getElementById(id);
   if(!m){m=document.createElement("div");m.id=id;m.style.cssText="position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:300;display:flex;align-items:flex-start;justify-content:center;overflow:auto;padding:4vh 1rem";
@@ -4776,7 +4787,7 @@ async function sendTimeOff(){
 async function cancelTimeOff(id){if(!confirm("Cancel this time off?"))return;const r=await api({action:"cancel_time_off",id});if(r.ok)openTimeOff();else showToast(r.error||"Couldn't cancel it.");}
 async function reviewTimeOff(id,decision){
   let note="";
-  if(decision==="decline"){note=prompt("Reason (optional, shared with them):","");if(note===null)return;}
+  if(decision==="decline"){note=await uiPrompt("Reason (optional, shared with them):","");if(note===null)return;}
   const r=await api({action:"review_time_off",id,decision,note});
   if(!r.ok){showToast(r.error||"Couldn't save that.");return;}
   showToast(decision==="approve"?"Approved.":"Declined."); _pmWorkload();
