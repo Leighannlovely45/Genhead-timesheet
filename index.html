@@ -1377,7 +1377,7 @@ function renderTS(uid){
     ${(role==="admin"||role==="hr")?`<div class="field"><label>Pay Rate ($/hr)</label><input type="number" id="pr" value="${d.rate}" placeholder="0.00" min="0" step="0.01" readonly title="Pay rates are set on the Team tab"></div>`:''}
     <div class="ts-save-wrap">
       ${statusBadge(d.status||(d.submitted?"submitted":"draft"))}
-      ${isViewing?'':'<button class="btn btn-primary" style="padding:.32rem .85rem;font-size:.78rem" onclick="manualSave()">&#128190; Save Draft</button>'}
+      ${isViewing?'':'<button class="btn btn-primary" style="padding:.32rem .85rem;font-size:.78rem" onclick="manualSave()">&#128190; Save Draft</button> <button class="btn btn-outline" style="padding:.32rem .75rem;font-size:.78rem" onclick="openTimeOff()" title="Request days off">🌴 Time off</button>'}
       <span id="save-confirm" class="ts-save-note">${(!isViewing&&d.submitted)?'Already submitted &mdash; edits save when you Resubmit':''}</span>
     </div>
   </div>`;
@@ -3468,6 +3468,7 @@ document.addEventListener("visibilitychange",()=>{if(!document.hidden&&cur&&_nt.
 function ntText(n){
   const who=escHtml(n.actor_name||"Someone"), task=escHtml(n.task_title||"a task");
   if(n.kind==="assigned") return `<b>${who}</b> assigned you <b>${task}</b>`;
+  if(n.kind==="time_off") return `🌴 ${escHtml(n.message||"Time off update")}`;
   if(n.kind==="ticket") return `🎫 New support request from <b>${escHtml(n.ticket_client||n.actor_name||"a client")}</b>: <b>${escHtml(n.ticket_subject||n.message||"")}</b>`;
   if(n.kind==="ticket_paid") return `💳 <b>${escHtml(n.ticket_client||n.actor_name||"A client")}</b> bought hours online: <b>${escHtml(n.message||"")}</b>`;
   if(n.kind==="ticket_reply") return `💬 <b>${escHtml(n.actor_name||"The client")}</b> (${escHtml(n.ticket_client||"client")}) replied on <b>${escHtml(n.ticket_subject||"")}</b>`;
@@ -3514,7 +3515,7 @@ function showNotifPop(n){
     setTimeout(()=>el.remove(),90000);
     return;
   }
-  el.innerHTML=`<div>${ntText(n)}</div>${n.message?`<div class="nt-msg">${escHtml(n.message)}</div>`:""}<div class="nt-msg" style="font-size:.68rem;margin-top:.3rem">${escHtml(n.project_name||"")} · click to open</div>`;
+  el.innerHTML=`<div>${ntText(n)}</div>${n.message&&n.kind!=="time_off"?`<div class="nt-msg">${escHtml(n.message)}</div>`:""}<div class="nt-msg" style="font-size:.68rem;margin-top:.3rem">${escHtml(n.project_name||"")} · click to open</div>`;
   el.onclick=()=>{el.remove();openNotif(n);};
   box.appendChild(el);
   setTimeout(()=>el.remove(),10000);
@@ -3551,6 +3552,11 @@ function markNotifRead(n){
 }
 async function openNotif(n){
   markNotifRead(n);
+  if(n.kind==="time_off"){
+    if(["admin","hr","manager"].includes(cur.role)&&/requested/.test(n.message||"")){switchTab('projects');setTimeout(()=>_pmWorkload(),900);}
+    else openTimeOff();
+    return;
+  }
   if(String(n.kind).indexOf("ticket")===0){ await goTickets(); if(n.task_id) openTicket(parseInt(n.task_id)); return; }
   if(n.kind==="meeting"){
     if(_nt.roomUrl){window.open(_nt.roomUrl,"_blank","noopener");
@@ -4355,6 +4361,7 @@ async function renderClients(){
         <td style="font-size:.76rem;color:var(--mid)">${c.ghl_contact_id||c.location_id||"—"}</td>
         <td style="white-space:nowrap">
           <button class="btn btn-outline" style="padding:.2rem .55rem;font-size:.72rem;margin-right:.35rem" onclick="editClient(${c.id},'${(c.name||'').replace(/'/g,"\\'")}','${c.type||'ghl_instance'}')">Edit</button>
+          <button class="btn btn-outline" style="padding:.2rem .55rem;font-size:.72rem;margin-right:.35rem" onclick="openClientDash(${c.id})" title="Hours, tasks and tickets at a glance">📊 Dashboard</button>
           <button class="btn btn-outline" style="padding:.2rem .55rem;font-size:.72rem;color:#ef4444" onclick="deactivateClient(${c.id},'${(c.name||'').replace(/'/g,"\\'")}')">Remove</button>
         </td>
       </tr>`;
@@ -4465,8 +4472,82 @@ function pmNavRender(){
   </div>`;
 }
 function pmRoot(){setTimeout(pmNavRender,0);return document.getElementById('projects-root');}
+// ── TIME OFF (everyone requests; Managers/HR/Admin approve in Workload) ──
+function _modal(id,html,width){
+  let m=document.getElementById(id);
+  if(!m){m=document.createElement("div");m.id=id;m.style.cssText="position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:300;display:flex;align-items:flex-start;justify-content:center;overflow:auto;padding:4vh 1rem";
+    m.onclick=e=>{if(e.target===m)m.remove();};document.body.appendChild(m);}
+  m.innerHTML=`<div style="background:var(--bg);color:var(--dark);border-radius:14px;padding:1.4rem 1.5rem;max-width:${width||520}px;width:100%;box-shadow:0 20px 60px rgba(0,0,0,.3)">${html}</div>`;
+  return m;
+}
+async function openTimeOff(){
+  const r=await fetch(`${API_BASE}?action=my_time_off&t=${Date.now()}`).then(x=>x.json()).catch(()=>null);
+  const items=(r&&r.items)||[], today=(r&&r.today)||new Date().toLocaleDateString("en-CA");
+  const inp="width:100%;background:var(--hover);border:1px solid var(--border);border-radius:8px;padding:.45rem .6rem;color:var(--dark);font-size:.85rem;box-sizing:border-box";
+  const col={pending:"#ca8a04",approved:"#10b981",declined:"#ef4444"};
+  const list=items.map(i=>`<div style="display:flex;gap:.5rem;align-items:center;padding:.4rem 0;border-bottom:1px solid var(--border);font-size:.82rem">
+      <span style="flex:1"><b>${toDates(i)}</b>${i.hours!=null?` · ${i.hours}h a day`:" · full day"}${i.note?` · <span style="color:var(--mid)">${escHtml(i.note)}</span>`:""}
+        ${i.review_note?`<div style="font-size:.74rem;color:var(--mid)">${escHtml(i.reviewed_by_name||"")}: ${escHtml(i.review_note)}</div>`:""}</span>
+      <span style="color:${col[i.status]||"var(--mid)"};font-weight:600;font-size:.76rem;text-transform:capitalize">${escHtml(i.status)}</span>
+      ${(i.status==="pending"||i.status==="approved")&&i.date_to>=today?`<button class="btn btn-outline" style="font-size:.72rem;padding:.2rem .5rem" onclick="cancelTimeOff(${i.id})">Cancel</button>`:""}</div>`).join("");
+  _modal("to-modal",`<h3 style="margin:0 0 .25rem">🌴 Time off</h3>
+    <p style="margin:0 0 .9rem;color:var(--mid);font-size:.8rem">Your manager is asked to approve it. Approved time off lowers your workload capacity and pauses end-of-day reminders on full days off.</p>
+    <div style="display:flex;gap:.6rem"><label style="flex:1;font-size:.78rem;font-weight:600">First day<input type="date" id="to-from" min="${today}" style="${inp}"></label>
+      <label style="flex:1;font-size:.78rem;font-weight:600">Last day<input type="date" id="to-to" min="${today}" style="${inp}"></label></div>
+    <label style="display:block;font-size:.78rem;font-weight:600;margin-top:.6rem">Hours off per day <span style="font-weight:400;color:var(--mid)">(leave empty for full days)</span><input type="number" id="to-hours" min="0.25" max="16" step="0.25" placeholder="e.g. 4" style="${inp}"></label>
+    <label style="display:block;font-size:.78rem;font-weight:600;margin-top:.6rem">Note <span style="font-weight:400;color:var(--mid)">(optional)</span><input id="to-note" maxlength="255" placeholder="e.g. Family trip" style="${inp}"></label>
+    <div style="display:flex;gap:.5rem;justify-content:flex-end;margin-top:.9rem"><button class="btn btn-outline" onclick="document.getElementById('to-modal').remove()">Close</button><button class="btn btn-primary" onclick="sendTimeOff()">Request time off</button></div>
+    <div style="margin-top:1.1rem;font-weight:600;font-size:.86rem">Your requests</div>${list||`<div style="font-size:.8rem;color:var(--mid);margin-top:.3rem">None yet.</div>`}`);
+}
+function toDates(i){const f=d=>new Date(d+"T12:00:00").toLocaleDateString("en-US",{weekday:"short",month:"short",day:"numeric"});return i.date_from===i.date_to?f(i.date_from):`${f(i.date_from)} – ${f(i.date_to)}`;}
+async function sendTimeOff(){
+  const f=document.getElementById("to-from").value, t=document.getElementById("to-to").value||f;
+  if(!f){showToast("Pick the first day off.");return;}
+  const r=await api({action:"request_time_off",date_from:f,date_to:t,hours:document.getElementById("to-hours").value,note:document.getElementById("to-note").value});
+  if(!r.ok){showToast(r.error||"Couldn't send the request.");return;}
+  showToast("Requested. Your manager has been notified."); openTimeOff();
+}
+async function cancelTimeOff(id){if(!confirm("Cancel this time off?"))return;const r=await api({action:"cancel_time_off",id});if(r.ok)openTimeOff();else showToast(r.error||"Couldn't cancel it.");}
+async function reviewTimeOff(id,decision){
+  let note="";
+  if(decision==="decline"){note=prompt("Reason (optional, shared with them):","");if(note===null)return;}
+  const r=await api({action:"review_time_off",id,decision,note});
+  if(!r.ok){showToast(r.error||"Couldn't save that.");return;}
+  showToast(decision==="approve"?"Approved.":"Declined."); _pmWorkload();
+}
+
+// ── CLIENT DASHBOARD ──
+async function openClientDash(cid,month){
+  const m=_modal("cd-modal",`<div style="color:var(--mid)">Loading…</div>`,820);
+  const r=await fetch(`${API_BASE}?action=client_dashboard&client_id=${cid}${month?`&month=${month}`:""}&t=${Date.now()}`).then(x=>x.json()).catch(()=>null);
+  if(!r||!r.success){m.querySelector("div").innerHTML=`<div style="color:#ef4444">Couldn't load it: ${escHtml((r&&r.error)||"error")}</div>`;return;}
+  const H=h=>(Math.round((parseFloat(h)||0)*10)/10)+"h";
+  const S=r.support||{}, G=r.gm||{};
+  const bar=(used,avail)=>{const p=avail>0?Math.min(100,used/avail*100):0;const c=avail>0&&used>avail?"#ef4444":p>=80?"#f59e0b":"#10b981";
+    return `<div style="height:8px;background:rgba(0,0,0,.08);border-radius:4px;overflow:hidden;margin:.3rem 0"><div style="height:100%;width:${p}%;background:${c}"></div></div>`;};
+  const card=(t,b)=>`<div style="flex:1;min-width:200px;border:1px solid var(--border);border-radius:10px;padding:.7rem .85rem">${t?`<div style="font-size:.72rem;color:var(--mid);text-transform:uppercase;letter-spacing:.04em">${t}</div>`:""}${b}</div>`;
+  const btLbl={billable:"Billable",growth:"Growth Manager",nonbillable:"Non-billable",marketing:"Marketing"};
+  const months=(r.months||[]).map(x=>`<option value="${x.value||x}"${(x.value||x)===r.month?" selected":""}>${escHtml(x.label||x)}</option>`).join("");
+  const tasks=(r.tasks||[]).slice(0,25).map(t=>`<tr><td>${escHtml(t.title)}${t.overdue?' <span style="color:#ef4444;font-size:.68rem;font-weight:700">OVERDUE</span>':""}</td><td style="color:var(--mid)">${escHtml(t.project_name||"")}</td><td>${escHtml(t.assignee||"Unassigned")}</td><td style="white-space:nowrap">${t.due_date?escHtml(String(t.due_date).slice(0,10)):"—"}</td></tr>`).join("");
+  const tks=(r.tickets||[]).map(t=>`<tr><td>${escHtml(t.subject)}</td><td style="text-transform:capitalize">${escHtml(String(t.status).replace("_"," "))}</td><td style="text-transform:capitalize;color:${t.priority==="urgent"?"#ef4444":"inherit"}">${escHtml(t.priority||"")}</td><td style="white-space:nowrap;color:var(--mid)">${escHtml(String(t.created_at||"").slice(0,10))}</td></tr>`).join("");
+  m.querySelector("div").innerHTML=`<div style="display:flex;align-items:center;gap:.6rem;flex-wrap:wrap;margin-bottom:.8rem">
+      <h3 style="margin:0;flex:1">📊 ${escHtml(r.client.name)} <span style="font-size:.78rem;font-weight:400;color:var(--mid)">${escHtml(r.client.plan_label||"")}</span></h3>
+      <select onchange="openClientDash(${cid},this.value)" style="background:var(--bg);color:var(--dark);border:1px solid var(--border);border-radius:6px;padding:.3rem .5rem;font-size:.8rem">${months}</select>
+      <button class="btn btn-outline" style="font-size:.76rem;padding:.25rem .7rem" onclick="document.getElementById('cd-modal').remove()">Close</button></div>
+    <div style="display:flex;gap:.6rem;flex-wrap:wrap;margin-bottom:.7rem">
+      ${card("Support hours",`<div style="font-size:1.25rem;font-weight:700">${H(S.remaining)} <span style="font-size:.78rem;font-weight:400;color:var(--mid)">left of ${H(S.available)}</span></div>${bar(S.used||0,S.available||0)}<div style="font-size:.72rem;color:var(--mid)">${H(S.used)} used${S.rollover?` · ${H(S.rollover)} rolled over`:""}${S.purchased?` · ${H(S.purchased)} bought`:""}</div>`)}
+      ${(G.available||G.used)?card("Growth Manager hours",`<div style="font-size:1.25rem;font-weight:700">${H(G.remaining)} <span style="font-size:.78rem;font-weight:400;color:var(--mid)">left of ${H(G.available)}</span></div>${bar(G.used||0,G.available||0)}<div style="font-size:.72rem;color:var(--mid)">${H(G.used)} used</div>`):""}
+      ${card("All hours this month",`<div style="font-size:1.25rem;font-weight:700">${H(r.hours.total)}</div><div style="font-size:.76rem;line-height:1.6;margin-top:.2rem">${Object.entries(r.hours.by_type).map(([k,v])=>`${btLbl[k]||escHtml(k)}: <b>${H(v)}</b>`).join("<br>")||'<span style="color:var(--mid)">None yet</span>'}</div>`)}
+      ${card("Open work",`<div style="font-size:1.25rem;font-weight:700">${r.tasks_open} <span style="font-size:.78rem;font-weight:400;color:var(--mid)">tasks</span>${r.tasks_overdue?` <span style="font-size:.8rem;color:#ef4444">· ${r.tasks_overdue} overdue</span>`:""}</div><div style="font-size:1.1rem;font-weight:700;margin-top:.2rem">${r.tickets_open} <span style="font-size:.78rem;font-weight:400;color:var(--mid)">open tickets</span></div>`)}
+    </div>
+    ${Object.keys(r.hours.by_person).length?`<div style="font-size:.8rem;margin-bottom:.8rem"><b>Who worked on it this month:</b> ${Object.entries(r.hours.by_person).map(([k,v])=>`${escHtml(k)} ${H(v)}`).join(" · ")}</div>`:""}
+    <div style="font-weight:600;font-size:.86rem;margin:.3rem 0">Open tasks</div>
+    ${tasks?`<div class="billing-tbl"><table style="font-size:.8rem"><thead><tr><th>Task</th><th>Project</th><th>Assigned</th><th>Due</th></tr></thead><tbody>${tasks}</tbody></table></div>`:`<div style="font-size:.8rem;color:var(--mid)">No open tasks.</div>`}
+    <div style="font-weight:600;font-size:.86rem;margin:.9rem 0 .3rem">Open support tickets</div>
+    ${tks?`<div class="billing-tbl"><table style="font-size:.8rem"><thead><tr><th>Subject</th><th>Status</th><th>Priority</th><th>Opened</th></tr></thead><tbody>${tks}</tbody></table></div>`:`<div style="font-size:.8rem;color:var(--mid)">No open tickets.</div>`}`;
+}
 // ── WORKLOAD (Managers: their team · HR/Admin: everyone) ─────────────────
-const _wl={range:'2w',from:'',to:'',open:{},data:null};
+const _wl={range:'2w',from:'',to:'',open:{},data:null,mode:'summary',toff:null};
 function wlDate(d){return d.toLocaleDateString('en-CA');}
 function wlRange(k){
   const t=new Date();t.setHours(12,0,0,0);
@@ -4486,11 +4567,22 @@ async function _pmWorkload(range){
   if(_wl.range!=='custom'){[_wl.from,_wl.to]=wlRange(_wl.range);}
   root.innerHTML='<div style="padding:2rem;text-align:center;color:var(--mid)">Loading workload…</div>';
   try{
-    const r=await fetch(`${API_BASE}?action=workload&from=${_wl.from}&to=${_wl.to}&t=${Date.now()}`).then(x=>x.json());
+    const [r,to]=await Promise.all([fetch(`${API_BASE}?action=workload&from=${_wl.from}&to=${_wl.to}&t=${Date.now()}`).then(x=>x.json()),
+      fetch(`${API_BASE}?action=time_off_requests&t=${Date.now()}`).then(x=>x.json()).catch(()=>null)]);
     if(!r.success)throw new Error(r.error||'Could not load');
-    _wl.data=r; _wlRender();
+    _wl.data=r; _wl.toff=to&&to.success?to:null; _wlRender();
   }catch(e){root.innerHTML=`<div style="padding:2rem;text-align:center;color:#f87171">Couldn't load the workload: ${escHtml(e.message)}</div>`;}
 }
+async function _wlAssign(taskId,personId){
+  const p=(_wl.data.people||[]).find(x=>x.id===personId); if(!p) return;
+  const q=new URLSearchParams({action:'update_task',id:taskId,assigned_to:String(personId).replace(/^e/,''),assigned_name:p.name,actor_id:myDbId(),actor_name:cur.name});
+  const r=await fetch(API_BASE+'?'+q).then(x=>x.json()).catch(()=>null);
+  if(!r||!r.success){showToast((r&&r.error)||"Couldn't assign it.");return;}
+  showToast(`Assigned to ${p.name}.`);
+  const t=(_pm.tasks||[]).find(x=>x.id===parseInt(taskId)); if(t){t.assigned_to=String(personId).replace(/^e/,'');t.assigned_name=p.name;}
+  _pmWorkload();
+}
+function _wlDrop(ev,personId){ev.preventDefault();const id=ev.dataTransfer.getData('taskId');if(id)_wlAssign(parseInt(id),personId);}
 function _wlCustom(){
   const f=document.getElementById('wl-from').value,t=document.getElementById('wl-to').value;
   if(!f||!t)return; _wl.range='custom';_wl.from=f;_wl.to=t;_pmWorkload();
@@ -4519,12 +4611,51 @@ function _wlRender(){
     <div class="wl-stat" style="padding:.55rem .85rem;border:1px solid var(--border);border-radius:8px;background:var(--bg);font-size:.8rem"><b style="font-size:1.05rem;color:${overdueAll?'#ef4444':'var(--dark)'}">${overdueAll}</b> overdue tasks</div>
     <div class="wl-stat" style="padding:.55rem .85rem;border:1px solid var(--border);border-radius:8px;background:var(--bg);font-size:.8rem"><b style="font-size:1.05rem">${d.unassigned.open}</b> open tasks with no one assigned${d.unassigned.overdue?` <span style="color:#ef4444">(${d.unassigned.overdue} overdue)</span>`:''}</div>
   </div>`;
+  // Time off waiting for approval
+  const pend=(_wl.toff&&_wl.toff.pending)||[];
+  if(pend.length) h+=`<div style="border:1px solid #fde04788;background:#fde04714;border-radius:10px;padding:.6rem .8rem;margin-bottom:.9rem">
+    <div style="font-weight:600;font-size:.86rem;margin-bottom:.3rem">🌴 Time off to approve</div>
+    ${pend.map(p=>`<div style="display:flex;gap:.5rem;align-items:center;flex-wrap:wrap;padding:.3rem 0;font-size:.82rem;border-top:1px solid var(--border)">
+      <span style="flex:1;min-width:200px"><b>${escHtml(p.name||"")}</b> · ${toDates(p)}${p.hours!=null?` · ${p.hours}h a day`:" · full day"}${p.note?` · <span style="color:var(--mid)">${escHtml(p.note)}</span>`:""}</span>
+      <button class="btn btn-primary" style="font-size:.74rem;padding:.25rem .65rem" onclick="reviewTimeOff(${p.id},'approve')">Approve</button>
+      <button class="btn btn-outline" style="font-size:.74rem;padding:.25rem .65rem;color:#ef4444;border-color:#ef444455" onclick="reviewTimeOff(${p.id},'decline')">Decline</button></div>`).join("")}</div>`;
+  const vbtn=(k,l)=>`<button class="btn ${_wl.mode===k?'btn-primary':'btn-outline'}" style="font-size:.76rem;padding:.3rem .75rem" onclick="_wl.mode='${k}';_wlRender()">${l}</button>`;
+  h+=`<div style="display:flex;gap:.4rem;margin-bottom:.7rem;align-items:center;flex-wrap:wrap">${vbtn('summary','Summary')}${vbtn('days','By day')}
+    <span style="font-size:.74rem;color:var(--mid);margin-left:.4rem">Drag an unassigned task onto a person to give it to them (or use its Assign menu).</span></div>`;
   if(!people.length){h+=`<div style="padding:2rem;text-align:center;color:var(--mid)">No one to show.</div>`;root.innerHTML=h;return;}
+  const trk=p=>p.tracking?`<div style="font-size:.7rem;color:#10b981;margin-top:.15rem" title="${p.tracking.kind==='timer'?'Timer running':'Chrome extension, last few minutes'}">● ${p.tracking.kind==='timer'?'Timer':'Tracking'}: ${escHtml(p.tracking.client||'')}${p.tracking.task?' · '+escHtml(p.tracking.task):''} (${p.tracking.minutes} min)</div>`:'';
+  const offNote=p=>p.time_off_days?`<div style="font-size:.7rem;color:#ca8a04">🌴 ${p.time_off_days} day${p.time_off_days===1?'':'s'} off in range</div>`:'';
+  const drop=id=>`ondragover="event.preventDefault();this.style.outline='2px dashed var(--teal)'" ondragleave="this.style.outline=''" ondrop="this.style.outline='';_wlDrop(event,'${id}')"`;
+  const unList=(d.unassigned_tasks||[]);
+  const opts=people.map(p=>`<option value="${escHtml(p.id)}">${escHtml(p.name)}</option>`).join('');
+  const unHtml=`<div style="border:1px solid var(--border);border-radius:10px;padding:.6rem .7rem;background:var(--bg)">
+    <div style="font-weight:600;font-size:.84rem;margin-bottom:.4rem">Unassigned tasks <span style="color:var(--mid);font-weight:400">(${unList.length})</span></div>
+    ${unList.length?unList.map(t=>`<div draggable="true" ondragstart="event.dataTransfer.setData('taskId','${t.id}')" style="border:1px solid var(--border);border-left:3px solid ${t.overdue?'#ef4444':'var(--teal)'};border-radius:7px;padding:.35rem .5rem;margin-bottom:.35rem;cursor:grab;font-size:.77rem;background:var(--bg)">
+      <div><b>${escHtml(t.title)}</b>${t.overdue?' <span style="color:#ef4444;font-size:.66rem;font-weight:700">OVERDUE</span>':''}</div>
+      <div style="color:var(--mid);font-size:.7rem">${escHtml(t.project_name||'')}${t.client_name?' · '+escHtml(t.client_name):''}${t.estimated_hours!=null?' · '+t.estimated_hours+'h':''}${t.due_date?' · due '+wlFmtD(t.due_date):''}</div>
+      <select onchange="if(this.value)_wlAssign(${t.id},this.value)" style="margin-top:.25rem;font-size:.7rem;padding:.1rem .3rem;background:var(--bg);color:var(--dark);border:1px solid var(--border);border-radius:5px"><option value="">Assign…</option>${opts}</select></div>`).join(''):'<div style="font-size:.78rem;color:var(--mid)">Everything has someone. ✓</div>'}</div>`;
+  if(_wl.mode==='days'){
+    const days=people[0].days||[];
+    const head=days.map(x=>{const dt=new Date(x.date+'T12:00:00');return `<th style="text-align:center;min-width:52px;font-size:.66rem;${x.date===d.today?'background:rgba(3,173,143,.18)':''}">${dt.toLocaleDateString('en-US',{weekday:'short'})}<br>${dt.getMonth()+1}/${dt.getDate()}</th>`;}).join('');
+    const cell=x=>{
+      if(x.off==='full') return `<td style="text-align:center;background:#fde04722;color:#ca8a04;font-size:.7rem" title="Time off">🌴 Off</td>`;
+      if(!x.work) return `<td style="background:rgba(0,0,0,.04)"></td>`;
+      if(x.past) return `<td style="text-align:center;color:var(--mid);font-size:.72rem" title="Logged">${x.logged?wlH(x.logged):'—'}</td>`;
+      const p=x.capacity>0?x.planned/x.capacity:(x.planned>0?2:0);
+      const bg=x.planned===0?'transparent':p>1?'#ef444430':p>=.8?'#f59e0b30':'#10b98125';
+      return `<td style="text-align:center;font-size:.72rem;background:${bg};${x.pending_off?'outline:1px dashed #ca8a04;':''}" title="${wlH(x.planned)} planned of ${wlH(x.capacity)}${x.off?' · part day off':''}${x.pending_off?' · time off requested':''}">${x.planned?wlH(x.planned):''}<div style="font-size:.6rem;color:var(--mid)">/${wlH(x.capacity)}</div></td>`;
+    };
+    const rows=people.map(p=>`<tr ${drop(p.id)}><td style="white-space:nowrap;min-width:150px"><strong>${escHtml(p.name)}</strong><div style="font-size:.7rem;color:${p.load_pct>100?'#ef4444':'var(--mid)'}">${p.load_pct==null?'—':p.load_pct+'%'} · ${wlH(p.planned_hours)}/${wlH(p.capacity_hours)}</div>${trk(p)}${offNote(p)}</td>${p.days.map(cell).join('')}</tr>`).join('');
+    h+=`<div style="display:flex;gap:.8rem;align-items:flex-start;flex-wrap:wrap"><div class="billing-tbl" style="flex:1;min-width:0;overflow-x:auto"><table><thead><tr><th>Person</th>${head}</tr></thead><tbody>${rows}</tbody></table></div>
+      <div style="width:250px;flex-shrink:0">${unHtml}</div></div>
+      <p style="font-size:.74rem;color:var(--mid);margin-top:.6rem">Each day shows planned hours over available hours. Past days show hours logged. 🌴 = approved time off; a dashed outline = time off requested. Green under 80%, amber 80–100%, red over.</p>`;
+    root.innerHTML=h; return;
+  }
   const rows=people.map(p=>{
     const pct=p.load_pct, w=pct==null?0:Math.min(100,pct), open=!!_wl.open[p.id];
     const notes=[p.no_estimate?`${p.no_estimate} without an estimate`:'',p.unscheduled?`${p.unscheduled} with no dates`:''].filter(Boolean).join(' · ');
-    let r=`<tr style="cursor:pointer" onclick="_wlToggle('${escHtml(p.id)}')">
-      <td style="white-space:nowrap"><span style="display:inline-block;width:1em;color:var(--mid)">${open?'▾':'▸'}</span><strong>${escHtml(p.name)}</strong></td>
+    let r=`<tr style="cursor:pointer" onclick="_wlToggle('${escHtml(p.id)}')" ${drop(p.id)}>
+      <td style="white-space:nowrap"><span style="display:inline-block;width:1em;color:var(--mid)">${open?'▾':'▸'}</span><strong>${escHtml(p.name)}</strong>${trk(p)}${offNote(p)}</td>
       <td style="min-width:210px">
         <div style="display:flex;align-items:center;gap:.5rem">
           <div style="flex:1;height:8px;background:rgba(0,0,0,.08);border-radius:4px;overflow:hidden"><div style="height:100%;width:${w}%;background:${loadColor(pct)}"></div></div>
@@ -4542,7 +4673,7 @@ function _wlRender(){
       const tr=p.tasks.length?p.tasks.map(t=>{
         const can=(_pm.tasks||[]).some(x=>x.id===t.id);
         const title=can?`<a href="#" onclick="event.preventDefault();_pmOpenTask(${t.id})" style="color:var(--teal)">${escHtml(t.title)}</a>`:escHtml(t.title);
-        return `<tr style="${t.in_window?'':'opacity:.55'}">
+        return `<tr style="${t.in_window?'':'opacity:.55'};cursor:grab" draggable="true" ondragstart="event.dataTransfer.setData('taskId','${t.id}')" title="Drag onto someone to reassign">
           <td>${title}${t.overdue?' <span style="color:#ef4444;font-size:.7rem;font-weight:600">OVERDUE</span>':''}</td>
           <td style="font-size:.76rem;color:var(--mid)">${escHtml(t.project_name||'')}${t.client_name?' · '+escHtml(t.client_name):''}</td>
           <td style="font-size:.76rem;white-space:nowrap">${wlFmtD(t.start_date)} → ${wlFmtD(t.due_date)}</td>
@@ -4555,10 +4686,10 @@ function _wlRender(){
     }
     return r;
   }).join('');
-  h+=`<div class="billing-tbl"><table>
+  h+=`<div style="display:flex;gap:.8rem;align-items:flex-start;flex-wrap:wrap"><div style="flex:1;min-width:0"><div class="billing-tbl"><table>
     <thead><tr><th>Person</th><th>Load</th><th style="text-align:center">Open tasks</th><th style="text-align:center">Due in range</th><th style="text-align:center">Overdue</th><th style="text-align:center">Logged in range</th><th></th></tr></thead>
-    <tbody>${rows}</tbody></table></div>
-  <p style="font-size:.74rem;color:var(--mid);margin-top:.7rem;line-height:1.5"><b>How load is worked out:</b> each open task's remaining estimate (estimate minus hours logged) is spread over the days between its start and due date, and the part that falls in this range is counted. Overdue tasks count in full. "Available" is the person's work days in the range (from today on) × their daily hours from <b>Team → Work hours</b> (8h if no start time is set). Tasks without an estimate or dates can't be counted, so they're listed in the last column.</p>`;
+    <tbody>${rows}</tbody></table></div></div><div style="width:250px;flex-shrink:0">${unHtml}</div></div>
+  <p style="font-size:.74rem;color:var(--mid);margin-top:.7rem;line-height:1.5"><b>How load is worked out:</b> each open task's remaining estimate (estimate minus hours logged) is spread over the person's available days between its start and due date (more on full days, none on days off), and the part that falls in this range is counted. Overdue tasks count in full, today. "Available" is the person's work days in the range (from today on) × their daily hours from <b>Team → Work hours</b> (8h if no start time is set), minus approved time off. Tasks without an estimate or dates can't be counted, so they're listed in the last column.</p>`;
   root.innerHTML=h;
 }
 
@@ -4943,7 +5074,7 @@ function _pmProjectBoard(projectId){
         <button class="btn btn-outline" style="font-size:.78rem;padding:.3rem .7rem" onclick="_pmProjectsView()">← All Projects</button>
       </div>
       <h2 style="margin:0">${escHtml(proj.name)}</h2>
-      <p style="margin:.2rem 0 0">${proj.client_name?escHtml(proj.client_name)+' · ':''}<span class="btype-tag bt-${proj.billing_type||'billable'}" style="font-size:.7rem">${billingLabel}</span>${proj.due_date?` · Due ${proj.due_date}`:''}</p>
+      <p style="margin:.2rem 0 0">${proj.client_name?escHtml(proj.client_name)+(proj.client_id&&["admin","hr","manager"].includes(cur.role)?` <a href="#" onclick="event.preventDefault();openClientDash(${parseInt(proj.client_id)})" style="font-size:.74rem;color:var(--teal)">📊 dashboard</a>`:'')+' · ':''}<span class="btype-tag bt-${proj.billing_type||'billable'}" style="font-size:.7rem">${billingLabel}</span>${proj.due_date?` · Due ${proj.due_date}`:''}</p>
       <div style="margin-top:.4rem;display:flex;align-items:center;gap:.35rem;flex-wrap:wrap;font-size:.76rem;color:var(--mid)">
         <span style="font-weight:600">Team:</span>
         ${proj.member_names?proj.member_names.split(", ").map(n=>`<span style="background:var(--hover);border:1px solid var(--border);border-radius:999px;padding:.1rem .5rem;color:var(--dark)">${escHtml(n)}</span>`).join(""):'<span>No one yet</span>'}

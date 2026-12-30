@@ -3,7 +3,7 @@
 // Safe to run repeatedly: it only ADDS missing tables/columns. It never drops,
 // renames or changes existing data. Runs once per SCHEMA_VERSION, then skips.
 
-define('SCHEMA_VERSION', '2026-12-30.4');
+define('SCHEMA_VERSION', '2026-12-30.5');
 
 function ensureSchema($db) {
     static $done = false;
@@ -339,6 +339,21 @@ function ensureSchema($db) {
     // Calendar: each person's private calendar feed address, and events they've added or dismissed
     $add('users', 'calendar_url', "VARCHAR(600) NULL");
     $add('clients', 'email_domains', "VARCHAR(500) NULL");
+    // Time off: requested by the person, approved by their manager, HR or Admin
+    $exec("CREATE TABLE IF NOT EXISTS time_off (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        user_id INT NOT NULL,
+        date_from DATE NOT NULL,
+        date_to DATE NOT NULL,
+        hours DECIMAL(5,2) NULL,
+        note VARCHAR(255) NULL,
+        status VARCHAR(10) NOT NULL DEFAULT 'pending',
+        reviewed_by INT NULL,
+        reviewed_at DATETIME NULL,
+        review_note VARCHAR(255) NULL,
+        created_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP,
+        INDEX (user_id, date_from), INDEX (status)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
     $exec("CREATE TABLE IF NOT EXISTS calendar_done (
         user_id INT NOT NULL,
         event_key CHAR(40) NOT NULL,

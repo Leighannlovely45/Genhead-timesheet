@@ -179,7 +179,7 @@ $ROLE_RULES = [
     'set_setting'=>['admin','hr'], 'test_invite_webhook'=>['admin','hr'], 'test_submission_webhook'=>['admin','hr'],
     'test_decision_webhook'=>['admin','hr'], 'sync_clients'=>['admin','hr'], 'add_client'=>['admin','hr'],
     'update_client'=>['admin','hr'], 'clean_clients'=>['admin','hr'], 'deactivate_user'=>['admin','hr'],
-    'workload'=>['admin','hr','manager'], 'load_domain_rules'=>['admin','hr'], 'save_domain_rule'=>['admin','hr'], 'delete_domain_rule'=>['admin','hr'], 'save_client_email_domains'=>['admin','hr'], 'add_employee'=>['admin','hr'], 'add_manager'=>['admin','hr'], 'update_employee'=>['admin','hr'],
+    'workload'=>['admin','hr','manager'], 'client_dashboard'=>['admin','hr','manager'], 'time_off_requests'=>['admin','hr','manager'], 'review_time_off'=>['admin','hr','manager'], 'load_domain_rules'=>['admin','hr'], 'save_domain_rule'=>['admin','hr'], 'delete_domain_rule'=>['admin','hr'], 'save_client_email_domains'=>['admin','hr'], 'add_employee'=>['admin','hr'], 'add_manager'=>['admin','hr'], 'update_employee'=>['admin','hr'],
     'remove_employee'=>['admin','hr'], 'toggle_active'=>['admin','hr'], 'assign_manager'=>['admin','hr'],
     'hr_override'=>['admin','hr'], 'flag_discrepancy'=>['admin','hr','manager'], 'set_delegate'=>['admin','hr','manager'],
     'proxy_webhook'=>['admin','hr'], 'schema_report'=>['admin'], 'ext_link_location'=>['admin','hr'], 'ext_rename_client'=>['admin','hr'],
@@ -219,6 +219,8 @@ if ($action === 'run_reminders') {
         if (!$end || $now < $end || $now->getTimestamp() > $end->getTimestamp() + 2 * 3600) { $skipped++; continue; }   // within 2h after day end
         $today = $now->format('Y-m-d');
         if ((string)$u['last_reminded'] === $today) { $skipped++; continue; }
+        $off = timeOffMap($db, [(int)$u['id']], $today, $today);
+        if (isset($off[(int)$u['id']]) && array_key_exists($today, $off[(int)$u['id']]) && $off[(int)$u['id']][$today] === null) { $skipped++; continue; }   // approved day off
         $tm = $db->prepare("SELECT 1 FROM timers WHERE user_id = ?"); $tm->execute([(int)$u['id']]);
         if ($tm->fetchColumn()) { $skipped++; continue; }                          // a timer is running
         $per = periodForDate($today); if (!$per) { $skipped++; continue; }
@@ -1929,6 +1931,100 @@ if ($action === 'day_timeline') {
                       'tracked_hours' => round($total / 3600, 2), 'timesheet_hours' => $tsHours, 'timezone' => $tz->getName()]); exit;
 }
 
+// ═══ TIME OFF ══════════════════════════════════════════════════════════════════════════════
+// Approved time off for some people across dates: [uid][Y-m-d] => hours off (null = the whole day)
+function timeOffMap($db, $uids, $from, $to, $statuses = ['approved']) {
+    $out = []; if (!$uids) return $out;
+    $in = implode(',', array_map('intval', $uids)); $st = "'" . implode("','", $statuses) . "'";
+    $q = $db->prepare("SELECT user_id, date_from, date_to, hours FROM time_off WHERE user_id IN ($in) AND status IN ($st) AND date_to >= ? AND date_from <= ?");
+    $q->execute([$from, $to]);
+    foreach ($q->fetchAll() as $r) {
+        for ($d = max($r['date_from'], $from); $d <= min($r['date_to'], $to); $d = date('Y-m-d', strtotime($d . ' +1 day'))) {
+            $h = $r['hours'] === null ? null : (float)$r['hours'];
+            $prev = $out[(int)$r['user_id']][$d] ?? false;
+            $out[(int)$r['user_id']][$d] = ($prev === null || $h === null) ? null : (($prev === false ? 0 : $prev) + $h);
+        }
+    }
+    return $out;
+}
+function timeOffRow($r) {
+    return ['id' => (int)$r['id'], 'user_id' => 'e' . $r['user_id'], 'name' => $r['name'] ?? null, 'date_from' => $r['date_from'], 'date_to' => $r['date_to'],
+            'hours' => $r['hours'] === null ? null : (float)$r['hours'], 'note' => $r['note'], 'status' => $r['status'],
+            'reviewed_by_name' => $r['reviewer'] ?? null, 'review_note' => $r['review_note'], 'created_at' => $r['created_at']];
+}
+function timeOffLabel($r) {
+    $a = date('M j', strtotime($r['date_from'])); $b = date('M j', strtotime($r['date_to']));
+    return ($a === $b ? $a : "$a – $b") . ($r['hours'] !== null ? ' (' . (float)$r['hours'] . 'h a day)' : '');
+}
+function bell($db, $toUid, $actor, $kind, $message) {
+    try { $db->prepare("INSERT INTO notifications (user_id, actor_id, actor_name, kind, task_id, project_id, message) VALUES (?,?,?,?,NULL,NULL,?)")
+             ->execute([(int)$toUid, (int)($actor['id'] ?? 0) ?: null, $actor['name'] ?? null, $kind, mb_substr($message, 0, 1000)]); } catch (Exception $e) {}
+}
+if (in_array($action, ['my_time_off','request_time_off','cancel_time_off','time_off_requests','review_time_off'], true)) {
+    $db = getDB(); $in = activityIn(); $me = activityMe($db); $uid = (int)$me['id'];
+    if (in_array($action, ['request_time_off','cancel_time_off','review_time_off'], true) && $method !== 'POST') { http_response_code(405); echo json_encode(['success'=>false,'error'=>'Please refresh the page and try again.']); exit; }
+    $today = (new DateTime('now', userTz($me)))->format('Y-m-d');
+    if ($action === 'my_time_off') {
+        $q = $db->prepare("SELECT t.*, r.name AS reviewer FROM time_off t LEFT JOIN users r ON r.id = t.reviewed_by WHERE t.user_id = ? AND t.date_to >= ? AND t.status <> 'cancelled' ORDER BY t.date_from DESC LIMIT 100");
+        $q->execute([$uid, date('Y-m-d', strtotime($today . ' -90 days'))]);
+        echo json_encode(['success' => true, 'items' => array_map('timeOffRow', $q->fetchAll()), 'today' => $today]); exit;
+    }
+    if ($action === 'request_time_off') {
+        $from = cleanDate($in['date_from'] ?? ''); $to = cleanDate($in['date_to'] ?? '') ?: $from;
+        if (!$from) { echo json_encode(['success'=>false,'error'=>'Pick the first day off.']); exit; }
+        if ($to < $from) { echo json_encode(['success'=>false,'error'=>'The last day is before the first day.']); exit; }
+        if ((strtotime($to) - strtotime($from)) / 86400 > 60) { echo json_encode(['success'=>false,'error'=>'Request up to 60 days at a time.']); exit; }
+        $hours = (isset($in['hours']) && $in['hours'] !== '' && $in['hours'] !== null) ? round((float)$in['hours'], 2) : null;
+        if ($hours !== null && ($hours <= 0 || $hours > 16)) { echo json_encode(['success'=>false,'error'=>'Hours off per day must be between 0.25 and 16 (leave it empty for full days).']); exit; }
+        $note = mb_substr(trim((string)($in['note'] ?? '')), 0, 255) ?: null;
+        $ov = $db->prepare("SELECT 1 FROM time_off WHERE user_id = ? AND status IN ('pending','approved') AND date_to >= ? AND date_from <= ? LIMIT 1"); $ov->execute([$uid, $from, $to]);
+        if ($ov->fetchColumn()) { echo json_encode(['success'=>false,'error'=>'You already have time off requested for some of those days.']); exit; }
+        $db->prepare("INSERT INTO time_off (user_id, date_from, date_to, hours, note) VALUES (?,?,?,?,?)")->execute([$uid, $from, $to, $hours, $note]);
+        $id = (int)$db->lastInsertId();
+        $row = ['date_from' => $from, 'date_to' => $to, 'hours' => $hours];
+        // Tell whoever approves: their manager, else every HR/Admin
+        $rev = [];
+        if ($me['manager_id']) { $m = $db->prepare("SELECT id, name, email FROM users WHERE id = ? AND status = 'active'"); $m->execute([(int)$me['manager_id']]); if ($x = $m->fetch()) $rev[] = $x; }
+        if (!$rev) $rev = $db->query("SELECT id, name, email FROM users WHERE status = 'active' AND role IN ('admin','hr') AND id <> " . $uid)->fetchAll();
+        foreach ($rev as $r) bell($db, $r['id'], $me, 'time_off', "{$me['name']} requested time off: " . timeOffLabel($row) . ($note ? " · $note" : ''));
+        fireNotificationWebhook($db, 'time_off_requested', ['employee_name' => $me['name'], 'employee_email' => $me['email'], 'manager_name' => $rev[0]['name'] ?? '',
+            'manager_email' => $rev[0]['email'] ?? '', 'dates' => timeOffLabel($row), 'date_from' => $from, 'date_to' => $to, 'hours_per_day' => $hours, 'note' => $note ?? '', 'review_url' => 'https://timesheet.genhead.com/']);
+        echo json_encode(['success' => true, 'id' => $id]); exit;
+    }
+    if ($action === 'cancel_time_off') {
+        $q = $db->prepare("SELECT * FROM time_off WHERE id = ? AND user_id = ?"); $q->execute([(int)($in['id'] ?? 0), $uid]); $r = $q->fetch();
+        if (!$r) { echo json_encode(['success'=>false,'error'=>'Not found.']); exit; }
+        if (!in_array($r['status'], ['pending','approved'], true) || $r['date_to'] < $today) { echo json_encode(['success'=>false,'error'=>"Past time off can't be cancelled here. Ask your manager."]); exit; }
+        $db->prepare("UPDATE time_off SET status = 'cancelled' WHERE id = ?")->execute([(int)$r['id']]);
+        echo json_encode(['success' => true]); exit;
+    }
+    // Reviewers: their team (Managers) or everyone (HR/Admin)
+    $ids = reviewableIds($AUTH);
+    if ($action === 'time_off_requests') {
+        if (!$ids) { echo json_encode(['success' => true, 'pending' => [], 'upcoming' => []]); exit; }
+        $inq = implode(',', array_map('intval', $ids));
+        $p = $db->query("SELECT t.*, u.name FROM time_off t JOIN users u ON u.id = t.user_id WHERE t.status = 'pending' AND t.user_id IN ($inq) ORDER BY t.date_from")->fetchAll();
+        $u = $db->prepare("SELECT t.*, u.name, r.name AS reviewer FROM time_off t JOIN users u ON u.id = t.user_id LEFT JOIN users r ON r.id = t.reviewed_by
+                           WHERE t.status = 'approved' AND t.user_id IN ($inq) AND t.date_to >= ? AND t.date_from <= ? ORDER BY t.date_from");
+        $u->execute([$today, date('Y-m-d', strtotime($today . ' +60 days'))]);
+        echo json_encode(['success' => true, 'pending' => array_map('timeOffRow', $p), 'upcoming' => array_map('timeOffRow', $u->fetchAll())]); exit;
+    }
+    if ($action === 'review_time_off') {
+        $q = $db->prepare("SELECT t.*, u.name, u.email FROM time_off t JOIN users u ON u.id = t.user_id WHERE t.id = ?"); $q->execute([(int)($in['id'] ?? 0)]); $r = $q->fetch();
+        if (!$r) { echo json_encode(['success'=>false,'error'=>'Not found.']); exit; }
+        if (!in_array((int)$r['user_id'], $ids, true)) { http_response_code(403); echo json_encode(['success'=>false,'error'=>"You can't review this person's time off."]); exit; }
+        $dec = ($in['decision'] ?? '') === 'approve' ? 'approved' : (($in['decision'] ?? '') === 'decline' ? 'declined' : '');
+        if (!$dec) { echo json_encode(['success'=>false,'error'=>'Approve or decline?']); exit; }
+        if ($r['status'] !== 'pending' && !($r['status'] === 'approved' && $dec === 'declined')) { echo json_encode(['success'=>false,'error'=>'This request was already ' . $r['status'] . '.']); exit; }
+        $note = mb_substr(trim((string)($in['note'] ?? '')), 0, 255) ?: null;
+        $db->prepare("UPDATE time_off SET status = ?, reviewed_by = ?, reviewed_at = NOW(), review_note = ? WHERE id = ?")->execute([$dec, $uid, $note, (int)$r['id']]);
+        bell($db, $r['user_id'], $me, 'time_off', "Your time off " . timeOffLabel($r) . " was " . ($dec === 'approved' ? 'approved' : 'declined') . " by {$me['name']}" . ($note ? ": $note" : '.'));
+        fireNotificationWebhook($db, $dec === 'approved' ? 'time_off_approved' : 'time_off_declined', ['employee_name' => $r['name'], 'employee_email' => $r['email'],
+            'manager_name' => $me['name'], 'dates' => timeOffLabel($r), 'date_from' => $r['date_from'], 'date_to' => $r['date_to'], 'note' => $note ?? '', 'login_url' => 'https://timesheet.genhead.com/']);
+        echo json_encode(['success' => true, 'status' => $dec]); exit;
+    }
+}
+
 const TIMER_LONG = 12 * 3600;   // longer than this asks before adding (forgotten timers)
 
 if (in_array($action, ['timer_status','timer_options','timer_start','timer_stop','timer_discard','timer_idle','timer_update'], true)) {
@@ -2252,7 +2348,51 @@ if ($method === 'GET') {
     }
 
     // ── LOAD PROJECTS ────────────────────────────────────────────────────────
-    // ── WORKLOAD: who has what, for a date window (Managers: their team; HR/Admin: everyone) ──
+    // ── CLIENT DASHBOARD: a quick check before a client call (Managers, HR, Admin; no pay) ──
+    if ($action === 'client_dashboard') {
+        $db = getDB();
+        $cid = (int)($_GET['client_id'] ?? 0);
+        $c = $db->prepare("SELECT * FROM clients WHERE id = ?"); $c->execute([$cid]); $client = $c->fetch();
+        if (!$client) { echo json_encode(['success' => false, 'error' => 'Client not found']); exit; }
+        $month = normMonth($_GET['month'] ?? '');
+        $mStart = $month . '-01'; $mEnd = date('Y-m-t', strtotime($mStart)); $today = date('Y-m-d');
+        $L = hoursLedger($db, [$client], $month)[$cid];
+        ensureEntryColumns($db);
+        $q = $db->prepare("SELECT COALESCE(te.billing_type, CASE WHEN te.billable = 0 THEN 'nonbillable' ELSE 'billable' END) AS bt, u.name AS person, SUM(te.hours) AS h
+              FROM timesheet_entries te JOIN timesheets ts ON ts.id = te.timesheet_id JOIN users u ON u.id = ts.user_id
+              WHERE te.client_id = ? AND ts.period_start IS NOT NULL AND ts.status IN ('draft','submitted','under_review','approved')
+                AND DATE_ADD(ts.period_start, INTERVAL te.day_index DAY) BETWEEN ? AND ? AND DATE_ADD(ts.period_start, INTERVAL te.day_index DAY) <= ?
+              GROUP BY bt, u.name");
+        $q->execute([$cid, $mStart, $mEnd, $today]);
+        $byType = []; $byPerson = []; $total = 0;
+        foreach ($q->fetchAll() as $r) {
+            $h = round((float)$r['h'], 2); if ($h == 0) continue;
+            $bt = $r['bt'] === 'growth' ? 'growth' : $r['bt'];
+            $byType[$bt] = round(($byType[$bt] ?? 0) + $h, 2); $byPerson[$r['person']] = round(($byPerson[$r['person']] ?? 0) + $h, 2); $total += $h;
+        }
+        arsort($byPerson);
+        $t = $db->prepare("SELECT t.id, t.title, t.stage, t.priority, t.due_date, t.start_date, t.estimated_hours, u.name AS assignee, p.name AS project_name, p.id AS project_id
+              FROM tasks t JOIN projects p ON p.id = t.project_id LEFT JOIN users u ON u.id = t.assigned_to
+              WHERE p.client_id = ? AND p.status NOT IN ('archived','completed') AND t.stage <> 'done'
+              ORDER BY t.due_date IS NULL, t.due_date, FIELD(t.priority,'high','medium','low') LIMIT 200");
+        $t->execute([$cid]); $tasks = $t->fetchAll();
+        $over = 0; foreach ($tasks as &$x) { $x['id'] = (int)$x['id']; $x['overdue'] = $x['due_date'] && substr($x['due_date'], 0, 10) < $today; if ($x['overdue']) $over++; } unset($x);
+        $pj = $db->prepare("SELECT id, name, status, start_date, due_date, estimated_hours FROM projects WHERE client_id = ? AND status NOT IN ('archived','completed') ORDER BY due_date IS NULL, due_date");
+        $pj->execute([$cid]);
+        $tk = []; $tkOpen = 0;
+        try {
+            $tq = $db->prepare("SELECT id, subject, status, priority, created_at, updated_at FROM tickets WHERE client_id = ? AND COALESCE(archived,0) = 0 AND status <> 'resolved' ORDER BY FIELD(priority,'urgent','normal','low'), created_at DESC LIMIT 20");
+            $tq->execute([$cid]); $tk = $tq->fetchAll(); $tkOpen = count($tk);
+        } catch (Exception $e) {}
+        echo json_encode(['success' => true, 'client' => ['id' => $cid, 'name' => $client['name'], 'plan_label' => $L['plan_label'], 'plan' => $L['plan_type'], 'type' => $client['type']],
+            'month' => $month, 'months' => monthList(), 'support' => $L['support'], 'gm' => $L['gm'],
+            'hours' => ['total' => round($total, 2), 'by_type' => $byType, 'by_person' => $byPerson],
+            'tasks' => $tasks, 'tasks_open' => count($tasks), 'tasks_overdue' => $over, 'projects' => $pj->fetchAll(),
+            'tickets' => $tk, 'tickets_open' => $tkOpen]);
+        exit;
+    }
+
+    // ── WORKLOAD: who has what, day by day (Managers: their team; HR/Admin: everyone) ──
     if ($action === 'workload') {
         $db = getDB();
         $today = date('Y-m-d');
@@ -2260,13 +2400,11 @@ if ($method === 'GET') {
         $to   = cleanDate($_GET['to'] ?? '')   ?: date('Y-m-d', strtotime($today . ' +13 days'));
         if ($to < $from) { [$from, $to] = [$to, $from]; }
         if ((strtotime($to) - strtotime($from)) / 86400 > 92) $to = date('Y-m-d', strtotime($from . ' +92 days'));
-        // Who this person may see
-        if (isPayRole($AUTH)) {
-            $people = $db->query("SELECT id, name, role, day_start, day_end, work_days FROM users WHERE status = 'active' ORDER BY name")->fetchAll();
-        } else {
+        $cols = "id, name, role, day_start, day_end, work_days, timezone";
+        if (isPayRole($AUTH)) $people = $db->query("SELECT $cols FROM users WHERE status = 'active' ORDER BY name")->fetchAll();
+        else {
             $ids = array_merge([(int)$AUTH['id']], reviewableIds($AUTH));
-            $in = implode(',', array_map('intval', $ids));
-            $people = $db->query("SELECT id, name, role, day_start, day_end, work_days FROM users WHERE status = 'active' AND id IN ($in) ORDER BY name")->fetchAll();
+            $people = $db->query("SELECT $cols FROM users WHERE status = 'active' AND id IN (" . implode(',', array_map('intval', $ids)) . ") ORDER BY name")->fetchAll();
         }
         $pids = array_map(fn($p) => (int)$p['id'], $people) ?: [0];
         $in = implode(',', $pids);
@@ -2275,28 +2413,58 @@ if ($method === 'GET') {
                     COALESCE(t.logged_hours,0) + COALESCE((SELECT SUM(te.hours) FROM timesheet_entries te WHERE te.task_id = t.id),0) AS logged,
                     p.id AS project_id, p.name AS project_name, COALESCE(p.client_name, (SELECT c.name FROM clients c WHERE c.id = p.client_id)) AS client_name
                  FROM tasks t JOIN projects p ON p.id = t.project_id
-                 WHERE t.stage <> 'done' AND p.status NOT IN ('archived','completed') AND t.assigned_to IN ($in)")->fetchAll();
-        $unassigned = $db->query("SELECT COUNT(*) AS n, SUM(t.due_date IS NOT NULL AND t.due_date < CURDATE()) AS overdue
-                 FROM tasks t JOIN projects p ON p.id = t.project_id WHERE t.stage <> 'done' AND p.status NOT IN ('archived','completed') AND (t.assigned_to IS NULL OR t.assigned_to = 0)")->fetch();
-        // Hours logged in the window (any work), by person
-        $lg = $db->prepare("SELECT ts.user_id, COALESCE(SUM(te.hours),0) AS h FROM timesheet_entries te JOIN timesheets ts ON ts.id = te.timesheet_id
-                 WHERE ts.user_id IN ($in) AND ts.period_start IS NOT NULL AND DATE_ADD(ts.period_start, INTERVAL te.day_index DAY) BETWEEN ? AND ? GROUP BY ts.user_id");
+                 WHERE t.stage <> 'done' AND p.status NOT IN ('archived','completed') AND (t.assigned_to IN ($in) OR t.assigned_to IS NULL OR t.assigned_to = 0)")->fetchAll();
+        // Days we need capacity for: the range, plus out to the latest due date (spreading uses the whole span)
+        $horizon = $to;
+        foreach ($tasks as $t) if ($t['due_date'] && substr($t['due_date'], 0, 10) > $horizon) $horizon = substr($t['due_date'], 0, 10);
+        $horizon = min($horizon, date('Y-m-d', strtotime($today . ' +366 days')));
+        $offMap = timeOffMap($db, $pids, min($from, $today), max($horizon, $to));
+        $pendMap = timeOffMap($db, $pids, $from, $to, ['pending']);
+        // Hours logged per person per day in the range
+        $lg = $db->prepare("SELECT ts.user_id, DATE_ADD(ts.period_start, INTERVAL te.day_index DAY) AS d, COALESCE(SUM(te.hours),0) AS h FROM timesheet_entries te JOIN timesheets ts ON ts.id = te.timesheet_id
+                 WHERE ts.user_id IN ($in) AND ts.period_start IS NOT NULL AND DATE_ADD(ts.period_start, INTERVAL te.day_index DAY) BETWEEN ? AND ? GROUP BY ts.user_id, d");
         $lg->execute([$from, $to]);
-        $logged = []; foreach ($lg->fetchAll() as $r) $logged[(int)$r['user_id']] = (float)$r['h'];
-        $winStart = max($from, $today);              // remaining work happens from today on
-        $days = fn($a, $b) => (int)round((strtotime($b) - strtotime($a)) / 86400) + 1;
-        $out = [];
+        $loggedDay = []; foreach ($lg->fetchAll() as $r) $loggedDay[(int)$r['user_id']][$r['d']] = (float)$r['h'];
+        // Tracking now: a running timer, or tracker time in the last 3 minutes
+        $now = time(); $tracking = [];
+        try {
+            foreach ($db->query("SELECT tm.user_id, tm.started_at, c.name AS client, t.title AS task FROM timers tm LEFT JOIN clients c ON c.id = tm.client_id LEFT JOIN tasks t ON t.id = tm.task_id WHERE tm.user_id IN ($in)")->fetchAll() as $r)
+                $tracking[(int)$r['user_id']] = ['kind' => 'timer', 'client' => $r['client'], 'task' => $r['task'], 'minutes' => (int)floor(($now - (int)$r['started_at']) / 60)];
+            $tq = $db->prepare("SELECT te.user_id, te.end_at, te.start_at, c.name AS client, t.title AS task FROM time_entries te LEFT JOIN clients c ON c.id = te.client_id LEFT JOIN tasks t ON t.id = te.task_id
+                                WHERE te.user_id IN ($in) AND te.source = 'tracker' AND te.end_at >= ? ORDER BY te.end_at DESC");
+            $tq->execute([$now - 180]);
+            foreach ($tq->fetchAll() as $r) if (!isset($tracking[(int)$r['user_id']]) && $r['client'])
+                $tracking[(int)$r['user_id']] = ['kind' => 'tracker', 'client' => $r['client'], 'task' => $r['task'], 'minutes' => (int)floor(($now - (int)$r['start_at']) / 60)];
+        } catch (Exception $e) {}
+        $out = []; $unassigned = []; $unOver = 0;
+        $byPerson = [];
+        foreach ($tasks as $t) {
+            if (!$t['assigned_to'] || !in_array((int)$t['assigned_to'], $pids, true)) {
+                if (!$t['assigned_to']) {
+                    $dd = $t['due_date'] ? substr($t['due_date'], 0, 10) : null; if ($dd && $dd < $today) $unOver++;
+                    $unassigned[] = ['id' => (int)$t['id'], 'title' => $t['title'], 'project_id' => (int)$t['project_id'], 'project_name' => $t['project_name'], 'client_name' => $t['client_name'],
+                                     'start_date' => $t['start_date'] ? substr($t['start_date'], 0, 10) : null, 'due_date' => $dd, 'priority' => $t['priority'],
+                                     'estimated_hours' => $t['estimated_hours'] !== null ? (float)$t['estimated_hours'] : null, 'overdue' => $dd && $dd < $today];
+                }
+                continue;
+            }
+            $byPerson[(int)$t['assigned_to']][] = $t;
+        }
+        usort($unassigned, fn($a, $b) => [$b['overdue'], $a['due_date'] === null, $a['due_date']] <=> [$a['overdue'], $b['due_date'] === null, $b['due_date']]);
+        $rangeDays = []; for ($d = $from; $d <= $to; $d = date('Y-m-d', strtotime($d . ' +1 day'))) $rangeDays[] = $d;
         foreach ($people as $p) {
             $uid = (int)$p['id'];
             $wd = $p['work_days'] === null ? '12345' : (string)$p['work_days'];
             $hpd = 8.0;
             if ($p['day_start'] && $p['day_end']) { $x = (strtotime($p['day_end']) - strtotime($p['day_start'])) / 3600; if ($x >= 1 && $x <= 16) $hpd = round($x, 2); }
-            $workDays = 0;
-            if ($winStart <= $to) for ($d = strtotime($winStart); $d <= strtotime($to); $d += 86400) if (strpos($wd, date('N', $d)) !== false) $workDays++;
-            $cap = round($workDays * $hpd, 2);
-            $mine = []; $planned = 0.0; $overdue = 0; $dueIn = 0; $unsched = 0; $noEst = 0;
-            foreach ($tasks as $t) {
-                if ((int)$t['assigned_to'] !== $uid) continue;
+            $capOf = function ($d) use ($wd, $hpd, $offMap, $uid) {
+                if (strpos($wd, date('N', strtotime($d))) === false) return 0.0;
+                if (array_key_exists($d, $offMap[$uid] ?? [])) { $o = $offMap[$uid][$d]; return $o === null ? 0.0 : max(0.0, $hpd - $o); }
+                return $hpd;
+            };
+            $plannedDay = [];   // date => hours of remaining estimates placed on that day
+            $mine = []; $overdue = 0; $dueIn = 0; $unsched = 0; $noEst = 0;
+            foreach ($byPerson[$uid] ?? [] as $t) {
                 $est = $t['estimated_hours'] !== null ? (float)$t['estimated_hours'] : null;
                 $rem = $est === null ? null : max(0, $est - (float)$t['logged']);
                 $sd = $t['start_date'] ? substr($t['start_date'], 0, 10) : null;
@@ -2304,34 +2472,47 @@ if ($method === 'GET') {
                 $isOver = $dd && $dd < $today;
                 if ($isOver) $overdue++;
                 if ($dd && $dd >= $from && $dd <= $to) $dueIn++;
-                // How much of the remaining estimate falls in this window
-                $share = 0.0; $inWin = false;
-                if ($isOver) { $share = 1.0; $inWin = true; }
-                elseif (!$sd && !$dd) { $unsched++; }
+                $place = [];   // date => share of the remaining estimate
+                if ($isOver) $place[$today] = 1.0;
+                elseif (!$sd && !$dd) $unsched++;
                 elseif ($dd) {
-                    $s0 = max($sd ?: $today, $today);
-                    if ($s0 > $dd) $s0 = $dd;
-                    $a = max($s0, $winStart); $b = min($dd, $to);
-                    if ($a <= $b) { $share = $days($a, $b) / $days($s0, $dd); $inWin = true; }
-                } else {                                    // start date only
-                    if ($sd <= $to) { $share = 1.0; $inWin = true; }
+                    $s0 = max($sd ?: $today, $today); if ($s0 > $dd) $s0 = $dd;
+                    $avail = []; for ($d = $s0; $d <= $dd; $d = date('Y-m-d', strtotime($d . ' +1 day'))) { $c = $capOf($d); if ($c > 0) $avail[$d] = $c; }
+                    if (!$avail) $place[$dd] = 1.0;
+                    else { $tot = array_sum($avail); foreach ($avail as $d => $c) $place[$d] = $c / $tot; }
+                } else $place[max($sd, $today)] = 1.0;   // start date only: on its start day
+                $part = 0.0; $inWin = false;
+                foreach ($place as $d => $share) {
+                    if ($d < $from || $d > $to) continue;
+                    $inWin = true;
+                    if ($rem !== null) { $h = $rem * $share; $plannedDay[$d] = ($plannedDay[$d] ?? 0) + $h; $part += $h; }
                 }
                 if ($inWin && $rem === null) $noEst++;
-                $part = $rem === null ? 0 : round($rem * $share, 2);
-                $planned += $part;
                 $mine[] = ['id' => (int)$t['id'], 'title' => $t['title'], 'stage' => $t['stage'], 'priority' => $t['priority'],
                            'project_id' => (int)$t['project_id'], 'project_name' => $t['project_name'], 'client_name' => $t['client_name'],
                            'start_date' => $sd, 'due_date' => $dd, 'estimated_hours' => $est, 'logged_hours' => round((float)$t['logged'], 2),
-                           'remaining_hours' => $rem, 'in_window' => $inWin, 'window_hours' => $part, 'overdue' => $isOver, 'unscheduled' => !$sd && !$dd];
+                           'remaining_hours' => $rem, 'in_window' => $inWin, 'window_hours' => round($part, 2), 'overdue' => $isOver, 'unscheduled' => !$sd && !$dd];
             }
             usort($mine, fn($a, $b) => [$b['overdue'], $a['due_date'] === null, $a['due_date']] <=> [$a['overdue'], $b['due_date'] === null, $b['due_date']]);
-            $out[] = ['id' => 'e' . $uid, 'name' => $p['name'], 'role' => $p['role'], 'hours_per_day' => $hpd, 'work_days_in_window' => $workDays,
-                      'capacity_hours' => $cap, 'planned_hours' => round($planned, 2), 'load_pct' => $cap > 0 ? (int)round($planned / $cap * 100) : null,
-                      'logged_hours' => round($logged[$uid] ?? 0, 2), 'open_tasks' => count($mine), 'overdue' => $overdue, 'due_in_window' => $dueIn,
-                      'unscheduled' => $unsched, 'no_estimate' => $noEst, 'tasks' => $mine];
+            $days = []; $cap = 0.0; $planned = 0.0; $workDays = 0; $offDays = 0;
+            foreach ($rangeDays as $d) {
+                $isWork = strpos($wd, date('N', strtotime($d))) !== false;
+                $off = array_key_exists($d, $offMap[$uid] ?? []) ? $offMap[$uid][$d] : false;
+                $c = $capOf($d); $past = $d < $today;
+                if (!$past) { $cap += $c; if ($c > 0) $workDays++; }
+                if ($off !== false && $isWork) $offDays++;
+                $pl = round($plannedDay[$d] ?? 0, 2); $planned += $pl;
+                $days[] = ['date' => $d, 'work' => $isWork, 'capacity' => round($c, 2), 'planned' => $pl, 'logged' => round($loggedDay[$uid][$d] ?? 0, 2), 'past' => $past,
+                           'off' => $off === false ? false : ($off === null ? 'full' : $off), 'pending_off' => array_key_exists($d, $pendMap[$uid] ?? [])];
+            }
+            $loggedRange = array_sum($loggedDay[$uid] ?? []);
+            $out[] = ['id' => 'e' . $uid, 'name' => $p['name'], 'role' => $p['role'], 'hours_per_day' => $hpd, 'work_days_in_window' => $workDays, 'time_off_days' => $offDays,
+                      'capacity_hours' => round($cap, 2), 'planned_hours' => round($planned, 2), 'load_pct' => $cap > 0 ? (int)round($planned / $cap * 100) : null,
+                      'logged_hours' => round($loggedRange, 2), 'open_tasks' => count($mine), 'overdue' => $overdue, 'due_in_window' => $dueIn,
+                      'unscheduled' => $unsched, 'no_estimate' => $noEst, 'tasks' => $mine, 'days' => $days, 'tracking' => $tracking[$uid] ?? null];
         }
         echo json_encode(['success' => true, 'from' => $from, 'to' => $to, 'today' => $today, 'people' => $out,
-                          'unassigned' => ['open' => (int)($unassigned['n'] ?? 0), 'overdue' => (int)($unassigned['overdue'] ?? 0)]]);
+                          'unassigned' => ['open' => count($unassigned), 'overdue' => $unOver], 'unassigned_tasks' => array_slice($unassigned, 0, 150)]);
         exit;
     }
 
@@ -2349,12 +2530,12 @@ if ($method === 'GET') {
         $params = [];
         if ($status) { $sql .= " WHERE p.status = ?"; $params[] = $status; }
         else          { $sql .= " WHERE p.status != 'archived'"; }
-        // Admin & HR see every project. Everyone else sees projects they're on the
+        // Admin, HR and Managers see every project. Everyone else sees projects they're on the
         // team for, created, or have a task assigned in.
         if ($viewer) {
             $vr = $db->prepare("SELECT role FROM users WHERE id = ? LIMIT 1");
             $vr->execute([$viewer]);
-            if (!in_array($vr->fetchColumn(), ['admin','hr'])) {
+            if (!in_array($vr->fetchColumn(), ['admin','hr','manager'])) {   // Managers see every project too
                 $sql .= " AND (p.created_by = ? OR EXISTS (SELECT 1 FROM project_members pm2 WHERE pm2.project_id = p.id AND pm2.user_id = ?)
                           OR EXISTS (SELECT 1 FROM tasks t2 WHERE t2.project_id = p.id AND t2.assigned_to = ?))";
                 array_push($params, $viewer, $viewer, $viewer);
