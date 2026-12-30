@@ -179,7 +179,7 @@ $ROLE_RULES = [
     'set_setting'=>['admin','hr'], 'test_invite_webhook'=>['admin','hr'], 'test_submission_webhook'=>['admin','hr'],
     'test_decision_webhook'=>['admin','hr'], 'sync_clients'=>['admin','hr'], 'add_client'=>['admin','hr'],
     'update_client'=>['admin','hr'], 'clean_clients'=>['admin','hr'], 'deactivate_user'=>['admin','hr'],
-    'add_employee'=>['admin','hr'], 'add_manager'=>['admin','hr'], 'update_employee'=>['admin','hr'],
+    'workload'=>['admin','hr','manager'], 'add_employee'=>['admin','hr'], 'add_manager'=>['admin','hr'], 'update_employee'=>['admin','hr'],
     'remove_employee'=>['admin','hr'], 'toggle_active'=>['admin','hr'], 'assign_manager'=>['admin','hr'],
     'hr_override'=>['admin','hr'], 'flag_discrepancy'=>['admin','hr','manager'], 'set_delegate'=>['admin','hr','manager'],
     'proxy_webhook'=>['admin','hr'], 'schema_report'=>['admin'], 'ext_link_location'=>['admin','hr'], 'ext_rename_client'=>['admin','hr'],
@@ -195,6 +195,7 @@ $ROLE_RULES += ['add_project'=>['admin','hr','manager'], 'archive_project'=>['ad
 if (in_array($action, ['create_test_admin', 'set_pin', 'verify_pin', 'upsert_time', 'fire_webhook'], true)) {
     http_response_code(410); echo json_encode(['success' => false, 'error' => 'This action has been removed.']); exit;
 }
+function cleanDate($v) { $v = trim((string)$v); return preg_match('/^\d{4}-\d{2}-\d{2}$/', $v) ? $v : null; }
 function sort_digits(&$s) { $a = str_split($s); sort($a); $s = implode('', array_filter($a, 'strlen')); }
 // ── END-OF-DAY REMINDERS ──────────────────────────────────────────────
 // A scheduled job calls this every 30 minutes with the key the deploy puts in reminders_key.php.
@@ -1854,6 +1855,89 @@ if ($method === 'GET') {
     }
 
     // ── LOAD PROJECTS ────────────────────────────────────────────────────────
+    // ── WORKLOAD: who has what, for a date window (Managers: their team; HR/Admin: everyone) ──
+    if ($action === 'workload') {
+        $db = getDB();
+        $today = date('Y-m-d');
+        $from = cleanDate($_GET['from'] ?? '') ?: $today;
+        $to   = cleanDate($_GET['to'] ?? '')   ?: date('Y-m-d', strtotime($today . ' +13 days'));
+        if ($to < $from) { [$from, $to] = [$to, $from]; }
+        if ((strtotime($to) - strtotime($from)) / 86400 > 92) $to = date('Y-m-d', strtotime($from . ' +92 days'));
+        // Who this person may see
+        if (isPayRole($AUTH)) {
+            $people = $db->query("SELECT id, name, role, day_start, day_end, work_days FROM users WHERE status = 'active' ORDER BY name")->fetchAll();
+        } else {
+            $ids = array_merge([(int)$AUTH['id']], reviewableIds($AUTH));
+            $in = implode(',', array_map('intval', $ids));
+            $people = $db->query("SELECT id, name, role, day_start, day_end, work_days FROM users WHERE status = 'active' AND id IN ($in) ORDER BY name")->fetchAll();
+        }
+        $pids = array_map(fn($p) => (int)$p['id'], $people) ?: [0];
+        $in = implode(',', $pids);
+        ensureEntryColumns($db);
+        $tasks = $db->query("SELECT t.id, t.title, t.stage, t.priority, t.assigned_to, t.start_date, t.due_date, t.estimated_hours,
+                    COALESCE(t.logged_hours,0) + COALESCE((SELECT SUM(te.hours) FROM timesheet_entries te WHERE te.task_id = t.id),0) AS logged,
+                    p.id AS project_id, p.name AS project_name, COALESCE(p.client_name, (SELECT c.name FROM clients c WHERE c.id = p.client_id)) AS client_name
+                 FROM tasks t JOIN projects p ON p.id = t.project_id
+                 WHERE t.stage <> 'done' AND p.status NOT IN ('archived','completed') AND t.assigned_to IN ($in)")->fetchAll();
+        $unassigned = $db->query("SELECT COUNT(*) AS n, SUM(t.due_date IS NOT NULL AND t.due_date < CURDATE()) AS overdue
+                 FROM tasks t JOIN projects p ON p.id = t.project_id WHERE t.stage <> 'done' AND p.status NOT IN ('archived','completed') AND (t.assigned_to IS NULL OR t.assigned_to = 0)")->fetch();
+        // Hours logged in the window (any work), by person
+        $lg = $db->prepare("SELECT ts.user_id, COALESCE(SUM(te.hours),0) AS h FROM timesheet_entries te JOIN timesheets ts ON ts.id = te.timesheet_id
+                 WHERE ts.user_id IN ($in) AND ts.period_start IS NOT NULL AND DATE_ADD(ts.period_start, INTERVAL te.day_index DAY) BETWEEN ? AND ? GROUP BY ts.user_id");
+        $lg->execute([$from, $to]);
+        $logged = []; foreach ($lg->fetchAll() as $r) $logged[(int)$r['user_id']] = (float)$r['h'];
+        $winStart = max($from, $today);              // remaining work happens from today on
+        $days = fn($a, $b) => (int)round((strtotime($b) - strtotime($a)) / 86400) + 1;
+        $out = [];
+        foreach ($people as $p) {
+            $uid = (int)$p['id'];
+            $wd = $p['work_days'] === null ? '12345' : (string)$p['work_days'];
+            $hpd = 8.0;
+            if ($p['day_start'] && $p['day_end']) { $x = (strtotime($p['day_end']) - strtotime($p['day_start'])) / 3600; if ($x >= 1 && $x <= 16) $hpd = round($x, 2); }
+            $workDays = 0;
+            if ($winStart <= $to) for ($d = strtotime($winStart); $d <= strtotime($to); $d += 86400) if (strpos($wd, date('N', $d)) !== false) $workDays++;
+            $cap = round($workDays * $hpd, 2);
+            $mine = []; $planned = 0.0; $overdue = 0; $dueIn = 0; $unsched = 0; $noEst = 0;
+            foreach ($tasks as $t) {
+                if ((int)$t['assigned_to'] !== $uid) continue;
+                $est = $t['estimated_hours'] !== null ? (float)$t['estimated_hours'] : null;
+                $rem = $est === null ? null : max(0, $est - (float)$t['logged']);
+                $sd = $t['start_date'] ? substr($t['start_date'], 0, 10) : null;
+                $dd = $t['due_date'] ? substr($t['due_date'], 0, 10) : null;
+                $isOver = $dd && $dd < $today;
+                if ($isOver) $overdue++;
+                if ($dd && $dd >= $from && $dd <= $to) $dueIn++;
+                // How much of the remaining estimate falls in this window
+                $share = 0.0; $inWin = false;
+                if ($isOver) { $share = 1.0; $inWin = true; }
+                elseif (!$sd && !$dd) { $unsched++; }
+                elseif ($dd) {
+                    $s0 = max($sd ?: $today, $today);
+                    if ($s0 > $dd) $s0 = $dd;
+                    $a = max($s0, $winStart); $b = min($dd, $to);
+                    if ($a <= $b) { $share = $days($a, $b) / $days($s0, $dd); $inWin = true; }
+                } else {                                    // start date only
+                    if ($sd <= $to) { $share = 1.0; $inWin = true; }
+                }
+                if ($inWin && $rem === null) $noEst++;
+                $part = $rem === null ? 0 : round($rem * $share, 2);
+                $planned += $part;
+                $mine[] = ['id' => (int)$t['id'], 'title' => $t['title'], 'stage' => $t['stage'], 'priority' => $t['priority'],
+                           'project_id' => (int)$t['project_id'], 'project_name' => $t['project_name'], 'client_name' => $t['client_name'],
+                           'start_date' => $sd, 'due_date' => $dd, 'estimated_hours' => $est, 'logged_hours' => round((float)$t['logged'], 2),
+                           'remaining_hours' => $rem, 'in_window' => $inWin, 'window_hours' => $part, 'overdue' => $isOver, 'unscheduled' => !$sd && !$dd];
+            }
+            usort($mine, fn($a, $b) => [$b['overdue'], $a['due_date'] === null, $a['due_date']] <=> [$a['overdue'], $b['due_date'] === null, $b['due_date']]);
+            $out[] = ['id' => 'e' . $uid, 'name' => $p['name'], 'role' => $p['role'], 'hours_per_day' => $hpd, 'work_days_in_window' => $workDays,
+                      'capacity_hours' => $cap, 'planned_hours' => round($planned, 2), 'load_pct' => $cap > 0 ? (int)round($planned / $cap * 100) : null,
+                      'logged_hours' => round($logged[$uid] ?? 0, 2), 'open_tasks' => count($mine), 'overdue' => $overdue, 'due_in_window' => $dueIn,
+                      'unscheduled' => $unsched, 'no_estimate' => $noEst, 'tasks' => $mine];
+        }
+        echo json_encode(['success' => true, 'from' => $from, 'to' => $to, 'today' => $today, 'people' => $out,
+                          'unassigned' => ['open' => (int)($unassigned['n'] ?? 0), 'overdue' => (int)($unassigned['overdue'] ?? 0)]]);
+        exit;
+    }
+
     if ($action === 'load_projects') {
         $db     = getDB();
         ensureProjectMembers($db);
@@ -2261,7 +2345,7 @@ if ($method === 'GET') {
         try {
             $projStmt = $db->prepare("
                 SELECT p.id, p.name, p.client_id, COALESCE(p.client_name, (SELECT c.name FROM clients c WHERE c.id = p.client_id)) AS client_name, p.billing_type, p.status,
-                    p.due_date, p.estimated_hours,
+                    p.due_date, p.start_date, p.estimated_hours,
                     (SELECT COUNT(*) FROM tasks tk WHERE tk.project_id=p.id) AS task_count,
                     (SELECT COUNT(*) FROM tasks tk WHERE tk.project_id=p.id AND tk.stage='done') AS done_count,
                     COALESCE((
@@ -2529,8 +2613,11 @@ if ($method === 'GET' && $action === 'forgot_pin') {
     exit;
 }
 
-if ($method === 'GET' && in_array($action, ['add_project','archive_project','delete_project','set_project_members','set_project_est_hours','log_task_time','add_task','update_task','add_task_comment','toggle_task_follower','delete_task'])) {
-    $body = applyAuthIds(normalizeUserIds($_GET), $action);
+// Project/task changes: one set of rules whether the page sends them as a link (GET) or as data (POST)
+if (($method === 'GET' && in_array($action, ['add_project','archive_project','delete_project','set_project_members','set_project_est_hours','log_task_time','add_task','update_task','add_task_comment','toggle_task_follower','delete_task']))
+    || ($method === 'POST' && in_array($action, ['add_project','add_task','update_task'], true))) {
+    $pb = $method === 'POST' ? json_decode(file_get_contents('php://input'), true) : null;
+    $body = applyAuthIds(normalizeUserIds(array_merge($_GET, is_array($pb) ? $pb : ($method === 'POST' ? $_POST : []))), $action);
     $db = getDB();
     ensureProjectMembers($db);
 
@@ -2547,6 +2634,8 @@ if ($method === 'GET' && in_array($action, ['add_project','archive_project','del
         $status      = in_array($body['status'] ?? '', ['active','on_hold','completed']) ? $body['status'] : 'active';
         $billingType = in_array($body['billing_type'] ?? '', ['billable','nonbillable','marketing','growth']) ? $body['billing_type'] : 'billable';
         $dueDate     = !empty($body['due_date'])  ? $body['due_date'] : null;
+        $startDate   = cleanDate($body['start_date'] ?? '');
+        if ($startDate && $dueDate && $startDate > $dueDate) { echo json_encode(['success'=>false,'error'=>'The start date is after the due date.']); exit; }
         $description = trim($body['description']  ?? '') ?: null;
         $createdBy   = (int)($body['created_by']  ?? 0);
         $estHours    = isset($body['estimated_hours']) && $body['estimated_hours'] !== '' ? (float)$body['estimated_hours'] : null;
@@ -2555,6 +2644,7 @@ if ($method === 'GET' && in_array($action, ['add_project','archive_project','del
         $db->prepare("INSERT INTO projects (name,client_id,client_name,status,billing_type,due_date,description,created_by,estimated_hours) VALUES (?,?,?,?,?,?,?,?,?)")
            ->execute([$name,$clientId,$clientName,$status,$billingType,$dueDate,$description,$createdBy,$estHours]);
         $newProjectId = (int)$db->lastInsertId();
+        if ($startDate) $db->prepare("UPDATE projects SET start_date = ? WHERE id = ?")->execute([$startDate, $newProjectId]);
         ensureProjectMembers($db);
         addProjectMember($db, $newProjectId, $createdBy);
         // No team sent (older callers, automations): start with the client's saved team
@@ -2573,6 +2663,8 @@ if ($method === 'GET' && in_array($action, ['add_project','archive_project','del
         $priority    = in_array($body['priority'] ?? '', ['low','medium','high']) ? $body['priority'] : 'medium';
         $stage       = in_array($body['stage'] ?? '', ['backlog','todo','inprogress','inreview','done']) ? $body['stage'] : 'backlog';
         $dueDate     = !empty($body['due_date'])   ? $body['due_date'] : null;
+        $startDate   = cleanDate($body['start_date'] ?? '');
+        if ($startDate && $dueDate && $startDate > $dueDate) { echo json_encode(['success'=>false,'error'=>'The start date is after the due date.']); exit; }
         $billingType = in_array($body['billing_type'] ?? '', ['billable','nonbillable','marketing','growth']) ? $body['billing_type'] : null;
         $estHours    = isset($body['estimated_hours']) && $body['estimated_hours'] !== '' ? (float)$body['estimated_hours'] : null;
         $createdBy   = (int)($body['created_by']  ?? 0);
@@ -2587,6 +2679,7 @@ if ($method === 'GET' && in_array($action, ['add_project','archive_project','del
         $db->prepare("INSERT INTO tasks (project_id,title,description,assigned_to,assigned_name,priority,stage,due_date,billing_type,estimated_hours,created_by) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
            ->execute([$projectId,$title,$description,$assignedTo,$assignedName,$priority,$stage,$dueDate,$billingType,$estHours,$createdBy]);
         $taskId=(int)$db->lastInsertId();
+        if ($startDate) $db->prepare("UPDATE tasks SET start_date = ? WHERE id = ?")->execute([$startDate, $taskId]);
         if ($assignedTo) addProjectMember($db, $projectId, $assignedTo);
         // Activity log
         $actorName=trim($body['actor_name']??'') ?: 'Someone';
@@ -2617,6 +2710,13 @@ if ($method === 'GET' && in_array($action, ['add_project','archive_project','del
             if ($chk !== true) { echo json_encode(['success'=>false,'error'=>$chk]); exit; }
         }
         if (isset($body['due_date']))      { $fields[]='due_date = ?';      $params[]=$body['due_date']?:null; }
+        if (array_key_exists('start_date', $body)) { $fields[]='start_date = ?'; $params[]=cleanDate($body['start_date']); }
+        if (array_key_exists('start_date', $body) || isset($body['due_date'])) {
+            $cur = $db->prepare("SELECT start_date, due_date FROM tasks WHERE id = ?"); $cur->execute([$id]); $cr = $cur->fetch() ?: [];
+            $sd = array_key_exists('start_date', $body) ? cleanDate($body['start_date']) : ($cr['start_date'] ?? null);
+            $dd = isset($body['due_date']) ? ($body['due_date'] ?: null) : ($cr['due_date'] ?? null);
+            if ($sd && $dd && $sd > substr($dd, 0, 10)) { echo json_encode(['success'=>false,'error'=>'The start date is after the due date.']); exit; }
+        }
         if (isset($body['estimated_hours']) && $body['estimated_hours']!=='') { $fields[]='estimated_hours = ?'; $params[]=(float)$body['estimated_hours']; }
         if (isset($body['logged_hours'])   && $body['logged_hours']!=='')    { $fields[]='logged_hours = ?';    $params[]=(float)$body['logged_hours']; }
         if (!$fields) { echo json_encode(['success'=>false,'error'=>'nothing to update']); exit; }
@@ -2999,6 +3099,13 @@ if ($method === 'POST') {
             $dd = trim((string)$body['due_date']);
             if ($dd !== '' && !preg_match('/^\d{4}-\d{2}-\d{2}$/', $dd)) { echo json_encode(['success'=>false,'error'=>'Due date must be a date']); exit; }
             $fields[]='due_date = ?'; $params[]=$dd ?: null;
+        }
+        if (array_key_exists('start_date', $body)) {
+            $sd = trim((string)$body['start_date']);
+            if ($sd !== '' && !cleanDate($sd)) { echo json_encode(['success'=>false,'error'=>'Start date must be a date']); exit; }
+            $fields[]='start_date = ?'; $params[]=$sd ?: null;
+            $cd = array_key_exists('due_date', $body) ? trim((string)$body['due_date']) : (function() use ($db, $id) { $q = $db->prepare("SELECT due_date FROM projects WHERE id = ?"); $q->execute([$id]); return (string)$q->fetchColumn(); })();
+            if ($sd !== '' && $cd !== '' && $sd > substr($cd, 0, 10)) { echo json_encode(['success'=>false,'error'=>'The start date is after the due date.']); exit; }
         }
         if (array_key_exists('description', $body)) { $fields[]='description = ?'; $params[]=trim((string)$body['description']) ?: null; }
         if (array_key_exists('estimated_hours', $body)) {

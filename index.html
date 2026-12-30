@@ -4252,10 +4252,108 @@ function pmNavRender(){
     ${tab('projects','📁 Projects',v==='projects'||v==='detail','_pmProjectsView()')}
     ${tab('board','▦ Task board',v==='board'&&!_pm.activeProject,"_pm.activeProject=null;_pm.view='board';_renderPMBoard()")}
     ${tab('mytasks','✓ My Tasks',v==='mytasks',"_pmMyTasks('open')",myOpen)}
+    ${["admin","hr","manager"].includes(cur.role)?tab('workload','👥 Workload',v==='workload',"_pmWorkload()"):''}
     ${tab('tickets','🎫 Ticketing',v==='tickets','goTickets()',_tk.openCount,true)}
   </div>`;
 }
 function pmRoot(){setTimeout(pmNavRender,0);return document.getElementById('projects-root');}
+// ── WORKLOAD (Managers: their team · HR/Admin: everyone) ─────────────────
+const _wl={range:'2w',from:'',to:'',open:{},data:null};
+function wlDate(d){return d.toLocaleDateString('en-CA');}
+function wlRange(k){
+  const t=new Date();t.setHours(12,0,0,0);
+  const add=(d,n)=>{const x=new Date(d);x.setDate(x.getDate()+n);return x;};
+  if(k==='week'){const dow=(t.getDay()+6)%7;return [wlDate(add(t,-dow)),wlDate(add(t,6-dow))];}
+  if(k==='nextweek'){const dow=(t.getDay()+6)%7;return [wlDate(add(t,7-dow)),wlDate(add(t,13-dow))];}
+  if(k==='month'){return [wlDate(new Date(t.getFullYear(),t.getMonth(),1,12)),wlDate(new Date(t.getFullYear(),t.getMonth()+1,0,12))];}
+  if(k==='30d'){return [wlDate(t),wlDate(add(t,29))];}
+  return [wlDate(t),wlDate(add(t,13))];
+}
+function wlFmtD(d){if(!d)return '—';const x=new Date(d+'T12:00:00');return x.toLocaleDateString('en-US',{month:'short',day:'numeric'});}
+function wlH(h){return h==null?'—':(Math.round(h*10)/10)+'h';}
+async function _pmWorkload(range){
+  _pm.view='workload';
+  const root=pmRoot(); if(!root)return;
+  if(range){_wl.range=range;}
+  if(_wl.range!=='custom'){[_wl.from,_wl.to]=wlRange(_wl.range);}
+  root.innerHTML='<div style="padding:2rem;text-align:center;color:var(--mid)">Loading workload…</div>';
+  try{
+    const r=await fetch(`${API_BASE}?action=workload&from=${_wl.from}&to=${_wl.to}&t=${Date.now()}`).then(x=>x.json());
+    if(!r.success)throw new Error(r.error||'Could not load');
+    _wl.data=r; _wlRender();
+  }catch(e){root.innerHTML=`<div style="padding:2rem;text-align:center;color:#f87171">Couldn't load the workload: ${escHtml(e.message)}</div>`;}
+}
+function _wlCustom(){
+  const f=document.getElementById('wl-from').value,t=document.getElementById('wl-to').value;
+  if(!f||!t)return; _wl.range='custom';_wl.from=f;_wl.to=t;_pmWorkload();
+}
+function _wlToggle(id){_wl.open[id]=!_wl.open[id];_wlRender();}
+function _wlRender(){
+  const root=pmRoot(); const d=_wl.data; if(!root||!d)return;
+  const btn=(k,l)=>`<button class="btn ${_wl.range===k?'btn-primary':'btn-outline'}" style="font-size:.76rem;padding:.3rem .75rem" onclick="_pmWorkload('${k}')">${l}</button>`;
+  const loadColor=p=>p==null?'var(--mid)':p>100?'#ef4444':p>=80?'#f59e0b':'#10b981';
+  const people=d.people||[];
+  const over=people.filter(p=>p.load_pct!=null&&p.load_pct>100).length;
+  const overdueAll=people.reduce((a,p)=>a+p.overdue,0);
+  let h=`<div class="dash-top">
+    <div><h2>Workload</h2><p>${cur.role==='manager'?'You and your team':'Everyone'} · ${wlFmtD(d.from)} – ${wlFmtD(d.to)}</p></div>
+  </div>
+  <div style="display:flex;gap:.4rem;flex-wrap:wrap;align-items:center;margin-bottom:.8rem">
+    ${btn('week','This week')}${btn('nextweek','Next week')}${btn('2w','Next 2 weeks')}${btn('month','This month')}${btn('30d','Next 30 days')}
+    <span style="margin-left:.4rem;font-size:.78rem;color:var(--mid)">or</span>
+    <input type="date" id="wl-from" value="${d.from}" class="pm-inp" style="margin:0;width:auto;padding:.25rem .4rem;font-size:.78rem">
+    <span style="font-size:.78rem;color:var(--mid)">to</span>
+    <input type="date" id="wl-to" value="${d.to}" class="pm-inp" style="margin:0;width:auto;padding:.25rem .4rem;font-size:.78rem">
+    <button class="btn btn-outline" style="font-size:.76rem;padding:.3rem .7rem" onclick="_wlCustom()">Show</button>
+  </div>
+  <div style="display:flex;gap:.6rem;flex-wrap:wrap;margin-bottom:.9rem">
+    <div class="wl-stat" style="padding:.55rem .85rem;border:1px solid var(--border);border-radius:8px;background:var(--bg);font-size:.8rem"><b style="font-size:1.05rem;color:${over?'#ef4444':'var(--dark)'}">${over}</b> over capacity</div>
+    <div class="wl-stat" style="padding:.55rem .85rem;border:1px solid var(--border);border-radius:8px;background:var(--bg);font-size:.8rem"><b style="font-size:1.05rem;color:${overdueAll?'#ef4444':'var(--dark)'}">${overdueAll}</b> overdue tasks</div>
+    <div class="wl-stat" style="padding:.55rem .85rem;border:1px solid var(--border);border-radius:8px;background:var(--bg);font-size:.8rem"><b style="font-size:1.05rem">${d.unassigned.open}</b> open tasks with no one assigned${d.unassigned.overdue?` <span style="color:#ef4444">(${d.unassigned.overdue} overdue)</span>`:''}</div>
+  </div>`;
+  if(!people.length){h+=`<div style="padding:2rem;text-align:center;color:var(--mid)">No one to show.</div>`;root.innerHTML=h;return;}
+  const rows=people.map(p=>{
+    const pct=p.load_pct, w=pct==null?0:Math.min(100,pct), open=!!_wl.open[p.id];
+    const notes=[p.no_estimate?`${p.no_estimate} without an estimate`:'',p.unscheduled?`${p.unscheduled} with no dates`:''].filter(Boolean).join(' · ');
+    let r=`<tr style="cursor:pointer" onclick="_wlToggle('${escHtml(p.id)}')">
+      <td style="white-space:nowrap"><span style="display:inline-block;width:1em;color:var(--mid)">${open?'▾':'▸'}</span><strong>${escHtml(p.name)}</strong></td>
+      <td style="min-width:210px">
+        <div style="display:flex;align-items:center;gap:.5rem">
+          <div style="flex:1;height:8px;background:rgba(0,0,0,.08);border-radius:4px;overflow:hidden"><div style="height:100%;width:${w}%;background:${loadColor(pct)}"></div></div>
+          <span style="font-size:.78rem;font-weight:600;color:${loadColor(pct)};min-width:3em;text-align:right">${pct==null?'—':pct+'%'}</span>
+        </div>
+        <div style="font-size:.7rem;color:var(--mid);margin-top:.15rem">${wlH(p.planned_hours)} planned of ${wlH(p.capacity_hours)} available (${p.work_days_in_window} days × ${p.hours_per_day}h)</div>
+      </td>
+      <td style="text-align:center">${p.open_tasks}</td>
+      <td style="text-align:center">${p.due_in_window}</td>
+      <td style="text-align:center;color:${p.overdue?'#ef4444':'inherit'};font-weight:${p.overdue?600:400}">${p.overdue}</td>
+      <td style="text-align:center">${wlH(p.logged_hours)}</td>
+      <td style="font-size:.72rem;color:var(--mid)">${notes}</td>
+    </tr>`;
+    if(open){
+      const tr=p.tasks.length?p.tasks.map(t=>{
+        const can=(_pm.tasks||[]).some(x=>x.id===t.id);
+        const title=can?`<a href="#" onclick="event.preventDefault();_pmOpenTask(${t.id})" style="color:var(--teal)">${escHtml(t.title)}</a>`:escHtml(t.title);
+        return `<tr style="${t.in_window?'':'opacity:.55'}">
+          <td>${title}${t.overdue?' <span style="color:#ef4444;font-size:.7rem;font-weight:600">OVERDUE</span>':''}</td>
+          <td style="font-size:.76rem;color:var(--mid)">${escHtml(t.project_name||'')}${t.client_name?' · '+escHtml(t.client_name):''}</td>
+          <td style="font-size:.76rem;white-space:nowrap">${wlFmtD(t.start_date)} → ${wlFmtD(t.due_date)}</td>
+          <td style="font-size:.76rem;text-align:right">${wlH(t.logged_hours)} / ${wlH(t.estimated_hours)}</td>
+          <td style="font-size:.76rem;text-align:right">${t.in_window?wlH(t.window_hours):'<span title="Outside this date range">later</span>'}</td>
+        </tr>`;}).join(''):`<tr><td colspan="5" style="color:var(--mid);font-size:.8rem">No open tasks.</td></tr>`;
+      r+=`<tr><td colspan="7" style="background:rgba(0,0,0,.02);padding:.4rem .6rem .7rem 1.8rem">
+        <table style="width:100%;font-size:.8rem"><thead><tr style="color:var(--mid);font-size:.7rem;text-align:left"><th>Task</th><th>Project</th><th>Start → Due</th><th style="text-align:right">Logged / Est.</th><th style="text-align:right">In this range</th></tr></thead><tbody>${tr}</tbody></table>
+      </td></tr>`;
+    }
+    return r;
+  }).join('');
+  h+=`<div class="billing-tbl"><table>
+    <thead><tr><th>Person</th><th>Load</th><th style="text-align:center">Open tasks</th><th style="text-align:center">Due in range</th><th style="text-align:center">Overdue</th><th style="text-align:center">Logged in range</th><th></th></tr></thead>
+    <tbody>${rows}</tbody></table></div>
+  <p style="font-size:.74rem;color:var(--mid);margin-top:.7rem;line-height:1.5"><b>How load is worked out:</b> each open task's remaining estimate (estimate minus hours logged) is spread over the days between its start and due date, and the part that falls in this range is counted. Overdue tasks count in full. "Available" is the person's work days in the range (from today on) × their daily hours from <b>Team → Work hours</b> (8h if no start time is set). Tasks without an estimate or dates can't be counted, so they're listed in the last column.</p>`;
+  root.innerHTML=h;
+}
+
 // Employees: open Projects from their timesheet (they have no tab bar)
 function openEmployeeProjects(){
   const body=document.getElementById("app-body");
@@ -4464,6 +4562,7 @@ function _pmProjectsView(clientFilter){
         </div>
         <div style="display:flex;gap:.5rem;align-items:center;flex-wrap:wrap">
           <span class="btype-tag bt-${p.billing_type||'billable'}">${billingLabel}</span>
+          ${p.start_date?`<span style="font-size:.72rem;color:var(--mid)">Starts ${String(p.start_date).slice(0,10)}</span>`:''}
           ${p.due_date?`<span style="font-size:.72rem;color:${overdue?'#f87171':'var(--mid)'}">Due ${p.due_date}</span>`:''}
           ${p.estimated_hours?`<span style="font-size:.72rem;color:var(--teal)">~${parseFloat(p.estimated_hours).toFixed(1)}h est.</span>`:`<button onclick="event.stopPropagation();_pmSetEstHours(${p.id})" style="font-size:.68rem;color:var(--mid);background:none;border:1px dashed var(--border);border-radius:4px;padding:.1rem .4rem;cursor:pointer">+ Est. Hours</button>`}
           ${canManage?`<button onclick="event.stopPropagation();_pmEditProjectModal(${p.id})" style="margin-left:auto;font-size:.65rem;color:var(--teal);background:none;border:1px solid var(--teal);border-radius:4px;padding:.1rem .45rem;cursor:pointer" title="Edit project details">&#9998; Edit</button>`:''}
@@ -4511,6 +4610,7 @@ function _pmTaskCard(t,s){
       <span style="font-size:.67rem;opacity:.65;font-weight:600">${btLabel}</span>
       <span style="flex:1"></span>
       ${hoursHtml}
+      ${t.start_date&&String(t.start_date).slice(0,10)>new Date().toLocaleDateString('en-CA')&&s.key!=='done'?`<span style="font-size:.68rem;opacity:.65" title="Starts ${String(t.start_date).slice(0,10)}">▷ ${String(t.start_date).slice(5,10)}</span>`:''}
       ${dueStr?`<span style="font-size:.68rem;font-weight:600;${isOverdue?'color:#ef4444':'opacity:.65'}">${isOverdue?'⚠ ':''}${dueStr}</span>`:''}
     </div>
     ${barHtml}
@@ -4798,6 +4898,10 @@ function _pmShowTaskPanel(task){
           </select>
         </div>
         <div>
+          <label style="font-size:.7rem;color:var(--mid);display:block;margin-bottom:.2rem">Start Date</label>
+          <input id="pm-edit-start" type="date" value="${(task.start_date||'').slice(0,10)}" class="pm-inp" style="margin:0;font-size:.8rem;padding:.35rem .5rem">
+        </div>
+        <div>
           <label style="font-size:.7rem;color:var(--mid);display:block;margin-bottom:.2rem">Due Date</label>
           <input id="pm-edit-due" type="date" value="${task.due_date||''}" class="pm-inp" style="margin:0;font-size:.8rem;padding:.35rem .5rem">
         </div>
@@ -4840,6 +4944,7 @@ function _pmShowTaskPanel(task){
     <div style="padding:.85rem 1.25rem;display:flex;gap:1.25rem;flex-wrap:wrap;border-bottom:1px solid var(--border)">
       <div><div style="font-size:.7rem;color:var(--mid);margin-bottom:.15rem">Assignee</div><div style="font-size:.85rem;color:var(--dark)">${escHtml(task.assigned_name||'Unassigned')}</div></div>
       <div><div style="font-size:.7rem;color:var(--mid);margin-bottom:.15rem">Priority</div><div style="font-size:.85rem;color:${task.priority==='high'?'#f87171':task.priority==='medium'?'#fb923c':'#4ade80'}">${task.priority}</div></div>
+      <div><div style="font-size:.7rem;color:var(--mid);margin-bottom:.15rem">Starts</div><div style="font-size:.85rem;color:var(--dark)">${(task.start_date||'').slice(0,10)||'—'}</div></div>
       <div><div style="font-size:.7rem;color:var(--mid);margin-bottom:.15rem">Due</div><div style="font-size:.85rem;color:var(--dark)">${task.due_date||'—'}</div></div>
       <div><div style="font-size:.7rem;color:var(--mid);margin-bottom:.15rem">Billing</div><span class="btype-tag bt-${curBt}">${(BILLING_TYPES.find(b=>b.key===curBt)||{label:'Billable'}).label}</span></div>
     </div>
@@ -4886,16 +4991,19 @@ async function _pmSaveTaskEdits(taskId){
   const assignName=assignEl&&assignEl.value?EMPS.find(e=>String(e.id).replace(/^e/,'')===String(assignEl.value).replace(/^e/,''))?.name||'':'';
   const priority=priEl?priEl.value:'medium';
   const due=dueEl?dueEl.value:'';
+  const startEl=document.getElementById('pm-edit-start');
+  const start=startEl?startEl.value:'';
+  if(start&&due&&start>due){showToast('The start date is after the due date.');return;}
   const estHours=estHEl?estHEl.value:'';
   const logHours=logHEl?logHEl.value:'';
   const billing=(document.getElementById('pm-edit-billing')||{}).value||'';
   try{
-    const p=new URLSearchParams({action:'update_task',id:taskId,assigned_to:assignId,assigned_name:assignName,priority,due_date:due,estimated_hours:estHours,logged_hours:logHours,billing_type:billing,actor_id:myDbId(),actor_name:cur.name});
+    const p=new URLSearchParams({action:'update_task',id:taskId,assigned_to:assignId,assigned_name:assignName,priority,due_date:due,start_date:start,estimated_hours:estHours,logged_hours:logHours,billing_type:billing,actor_id:myDbId(),actor_name:cur.name});
     const r=await fetch(API_BASE+'?'+p).then(x=>x.json());
     if(!r.success)throw new Error(r.error||'Unknown error');
     // Update local state
     const t=_pm.tasks.find(t=>t.id===taskId);
-    if(t){t.assigned_to=assignId;t.assigned_name=assignName;t.priority=priority;t.due_date=due;t.estimated_hours=estHours||null;t.logged_hours=logHours||null;if(billing)t.billing_type=billing;}
+    if(t){t.assigned_to=assignId;t.assigned_name=assignName;t.priority=priority;t.due_date=due;t.start_date=start||null;t.estimated_hours=estHours||null;t.logged_hours=logHours||null;if(billing)t.billing_type=billing;}
     // Close panel and re-render
     const panel=document.getElementById('pm-task-panel');
     if(panel)panel.remove();
@@ -5089,8 +5197,10 @@ function _pmProjectModalHTML(){
       <select id="pm-proj-billing" class="pm-inp">
         ${BILLING_TYPES.map(b=>`<option value="${b.key}">${b.label}</option>`).join('')}
       </select>
+      <div style="display:flex;gap:.6rem"><div style="flex:1"><label class="pm-lbl">Start Date</label>
+      <input id="pm-proj-start" type="date" class="pm-inp"></div><div style="flex:1">
       <label class="pm-lbl">Due Date</label>
-      <input id="pm-proj-due" type="date" class="pm-inp">
+      <input id="pm-proj-due" type="date" class="pm-inp"></div></div>
       <label class="pm-lbl">Estimated Hours <span style="color:var(--mid);font-weight:400">(optional)</span></label>
       <input id="pm-proj-est-hours" type="number" min="0" step="0.5" placeholder="e.g. 40" class="pm-inp">
       <label class="pm-lbl">Project Team <span style="color:var(--mid);font-weight:400">(who can see this project)</span></label>
@@ -5119,6 +5229,7 @@ function _pmAddProjectModal(){
   modal.querySelector('#pm-proj-name').value='';
   modal.querySelector('#pm-proj-desc').value='';
   modal.querySelector('#pm-proj-due').value='';
+  modal.querySelector('#pm-proj-start').value='';
   const eh=modal.querySelector('#pm-proj-est-hours');
   if(eh)eh.value='';
   const csel=modal.querySelector('#pm-proj-client');
@@ -5175,6 +5286,7 @@ function _pmEditProjectModal(projectId){
   modal.querySelector('#pm-proj-name').value=p.name||'';
   modal.querySelector('#pm-proj-desc').value=p.description||'';
   modal.querySelector('#pm-proj-due').value=(p.due_date||'').slice(0,10);
+  modal.querySelector('#pm-proj-start').value=(p.start_date||'').slice(0,10);
   modal.querySelector('#pm-proj-est-hours').value=(p.estimated_hours!=null&&p.estimated_hours!=='')?parseFloat(p.estimated_hours):'';
   const bill=modal.querySelector('#pm-proj-billing');bill.value=p.billing_type||'billable';if(!bill.value)bill.value='billable';
   modal.querySelector('#pm-proj-status-wrap').style.display='';
@@ -5315,6 +5427,8 @@ async function _pmSaveProject(){
   const desc=document.getElementById('pm-proj-desc').value.trim();
   const billing=document.getElementById('pm-proj-billing').value;
   const due=document.getElementById('pm-proj-due').value;
+  const start=document.getElementById('pm-proj-start').value;
+  if(start&&due&&start>due){alert('The start date is after the due date.');return;}
   const clientEl=document.getElementById('pm-proj-client');
   const clientId=clientEl?clientEl.value:'';
   const estEl=document.getElementById('pm-proj-est-hours');
@@ -5326,7 +5440,7 @@ async function _pmSaveProject(){
     const btn=document.getElementById('pm-proj-save');btn.disabled=true;
     try{
       const teamIds=[...document.querySelectorAll('.pm-newproj-cb:checked')].map(c=>c.value).join(',');
-      const body={id:parseInt(editId),name,description:desc,billing_type:billing,due_date:due||'',estimated_hours:estHours,
+      const body={id:parseInt(editId),name,description:desc,billing_type:billing,due_date:due||'',start_date:start||'',estimated_hours:estHours,
         status:document.getElementById('pm-proj-status').value,user_ids:teamIds};
       const saveTeam=document.getElementById('pm-proj-saveteam')?.checked;
       if(saveTeam)body.save_client_team=1;
@@ -5348,7 +5462,7 @@ async function _pmSaveProject(){
   try{
     const teamIds=[...document.querySelectorAll('.pm-newproj-cb:checked')].map(c=>c.value).join(',');
     const saveTeam=!!(clientId&&document.getElementById('pm-proj-saveteam')?.checked);
-    const p=new URLSearchParams({action:'add_project',name,description:desc,billing_type:billing,due_date:due||'',estimated_hours:estHours,created_by:myDbId(),client_id:clientId||'',user_ids:teamIds});
+    const p=new URLSearchParams({action:'add_project',name,description:desc,billing_type:billing,due_date:due||'',start_date:start||'',estimated_hours:estHours,created_by:myDbId(),client_id:clientId||'',user_ids:teamIds});
     if(saveTeam)p.set('save_client_team','1');
     const r=await fetch(API_BASE+'?'+p).then(x=>x.json());
     if(!r.success)throw new Error(r.error||'Unknown error');
@@ -5386,8 +5500,10 @@ function _pmTaskModalHTML(){
       <select id="pm-task-stage" class="pm-inp">
         ${STAGES.map(s=>`<option value="${s.key}">${s.label}</option>`).join('')}
       </select>
+      <div style="display:flex;gap:.6rem"><div style="flex:1"><label class="pm-lbl">Start Date</label>
+      <input id="pm-task-start" type="date" class="pm-inp"></div><div style="flex:1">
       <label class="pm-lbl">Due Date</label>
-      <input id="pm-task-due" type="date" class="pm-inp">
+      <input id="pm-task-due" type="date" class="pm-inp"></div></div>
       <label class="pm-lbl">Est. Hours <span style="color:var(--mid);font-weight:400">(optional)</span></label>
       <input id="pm-task-est-hours" type="number" min="0" step="0.5" placeholder="e.g. 4" class="pm-inp">
       <div style="display:flex;gap:.6rem;justify-content:flex-end;margin-top:.5rem">
@@ -5415,6 +5531,7 @@ function _pmAddTaskModal(projectId){
   document.getElementById('pm-task-priority').value='medium';
   document.getElementById('pm-task-stage').value='backlog';
   document.getElementById('pm-task-due').value='';
+  document.getElementById('pm-task-start').value='';
   const estEl=document.getElementById('pm-task-est-hours');
   if(estEl) estEl.value='';
   modal.style.display='flex';
@@ -5431,13 +5548,15 @@ async function _pmSaveTask(){
   const priority=document.getElementById('pm-task-priority').value;
   const stage=document.getElementById('pm-task-stage').value;
   const due=document.getElementById('pm-task-due').value;
+  const start=document.getElementById('pm-task-start').value;
+  if(start&&due&&start>due){alert('The start date is after the due date.');return;}
   const estHEl=document.getElementById('pm-task-est-hours');
   const estHours=estHEl&&estHEl.value?estHEl.value:'';
   if(!projId){alert('No project selected.');return;}
   if(!title){alert('Task title is required.');return;}
   try{
     const billing=(document.getElementById('pm-task-billing')||{}).value||'';
-    const p=new URLSearchParams({action:'add_task',project_id:projId,title,description:desc||'',assigned_to:assignId||'',assigned_name:assignName||'',priority,stage,due_date:due||'',estimated_hours:estHours,billing_type:billing,created_by:cur.db_id||parseInt((cur.id||'').replace(/^e/,''))||0,actor_name:cur.name});
+    const p=new URLSearchParams({action:'add_task',project_id:projId,title,description:desc||'',assigned_to:assignId||'',assigned_name:assignName||'',priority,stage,due_date:due||'',start_date:start||'',estimated_hours:estHours,billing_type:billing,created_by:cur.db_id||parseInt((cur.id||'').replace(/^e/,''))||0,actor_name:cur.name});
     const r=await fetch(API_BASE+'?'+p).then(x=>x.json());
     if(!r.success)throw new Error(r.error||'Unknown error');
     // Add new task to local cache so board re-renders immediately
