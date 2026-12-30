@@ -1971,6 +1971,12 @@ function renderDash(){
       </select>
     </div>
     <div id="team-table-wrap" style="background:var(--bg);border-radius:10px;border:1px solid var(--border);padding:1rem"></div>
+    <!-- Work hours & reminders -->
+    <div style="margin-top:1.4rem">
+      <h3 style="margin:0 0 .2rem;font-size:1.02rem">Work hours &amp; reminders</h3>
+      <p style="margin:0 0 .7rem;color:var(--mid);font-size:.8rem">Set the days and hours each person works. On their work days, anyone with no hours logged gets one reminder email after their workday ends (in their own time zone). Changes save as you make them.</p>
+      <div id="wh-wrap" style="background:var(--bg);border-radius:10px;border:1px solid var(--border);padding:1rem;overflow-x:auto"></div>
+    </div>
     <!-- Add/Edit Member Modal -->
     <div id="member-modal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:200;align-items:center;justify-content:center">
       <div style="background:var(--bg);border-radius:14px;padding:1.75rem;max-width:420px;width:90%;box-shadow:0 20px 60px rgba(0,0,0,.3)">
@@ -2679,6 +2685,7 @@ async function confirmReview(){
 function renderTeam(){
   const wrap=document.getElementById("team-table-wrap");
   if(!wrap) return;
+  renderWorkHours();
   const q=(document.getElementById("team-search")?.value||"").toLowerCase();
   const roleFilter=document.getElementById("team-role-filter")?.value||"";
   let allStaff=EMPS.slice();
@@ -2731,6 +2738,67 @@ function renderTeam(){
     <tbody>${rows}</tbody>
   </table></div>`;
 }
+// ── WORK HOURS & REMINDERS (Team tab) ───────────────────────────────────
+const WH_DAYS=[["1","Mon"],["2","Tue"],["3","Wed"],["4","Thu"],["5","Fri"],["6","Sat"],["7","Sun"]];
+function whTzOptions(tz){
+  const list=TZ_CHOICES.some(([v])=>v===tz)?TZ_CHOICES:[[tz,tz],...TZ_CHOICES];
+  return list.map(([v,l])=>`<option value="${escHtml(v)}"${v===tz?" selected":""}>${escHtml(l)}</option>`).join("");
+}
+function whDays(e){return e.work_days==null?"12345":String(e.work_days);}
+function renderWorkHours(){
+  const w=document.getElementById("wh-wrap"); if(!w) return;
+  const people=EMPS.filter(e=>e.active!==false&&e.active!==0&&e.status!=="inactive").slice().sort((a,b)=>String(a.name).localeCompare(String(b.name)));
+  if(!people.length){w.innerHTML=`<div style="padding:1rem;text-align:center;color:var(--mid)">No team members yet.</div>`;return;}
+  const chip=(id,d,l,on)=>`<button type="button" class="wh-day" data-day="${d}" data-on="${on?1:0}" onclick="whToggleDay('${id}','${d}')" style="padding:.22rem .42rem;margin:0 .12rem .12rem 0;border-radius:6px;font-size:.72rem;cursor:pointer;border:1px solid ${on?"var(--teal)":"var(--border)"};background:${on?"var(--teal)":"transparent"};color:${on?"#fff":"var(--mid)"}">${l}</button>`;
+  const inp="background:var(--bg);color:var(--dark);border:1px solid var(--border);border-radius:6px;padding:.3rem .4rem;font-size:.8rem";
+  const rows=people.map(e=>{
+    const id=escHtml(e.id), days=whDays(e), on=String(e.reminders_on??"1")!=="0";
+    return `<tr id="wh-row-${id}">
+      <td style="white-space:nowrap"><strong>${escHtml(e.name||"")}</strong></td>
+      <td style="white-space:nowrap">${WH_DAYS.map(([d,l])=>chip(id,d,l,days.includes(d))).join("")}</td>
+      <td><input type="time" class="wh-start" value="${escHtml(e.day_start||"")}" onchange="whSave('${id}',{day_start:this.value})" style="${inp}"></td>
+      <td><input type="time" class="wh-end" value="${escHtml(e.day_end||"17:00")}" onchange="if(this.value)whSave('${id}',{day_end:this.value})" style="${inp}"></td>
+      <td><select class="wh-tz" onchange="whSave('${id}',{timezone:this.value})" style="${inp};max-width:190px">${whTzOptions(e.timezone||"America/Chicago")}</select></td>
+      <td style="text-align:center"><input type="checkbox" class="wh-rem" ${on?"checked":""} onchange="whSave('${id}',{reminders_on:this.checked?1:0})" title="Send end-of-day reminders"></td>
+      <td><span id="wh-st-${id}" style="font-size:.74rem;color:var(--mid)"></span></td>
+    </tr>`;
+  }).join("");
+  w.innerHTML=`<div style="display:flex;flex-wrap:wrap;gap:.5rem;align-items:center;margin-bottom:.8rem;padding:.6rem .7rem;border:1px dashed var(--border);border-radius:8px;font-size:.8rem">
+      <strong style="margin-right:.3rem">Set for everyone:</strong>
+      <span id="wh-all-days">${WH_DAYS.map(([d,l])=>`<label style="margin-right:.35rem;white-space:nowrap"><input type="checkbox" value="${d}" ${+d<=5?"checked":""}> ${l}</label>`).join("")}</span>
+      <label>Starts <input type="time" id="wh-all-start" value="09:00" style="${inp}"></label>
+      <label>Ends <input type="time" id="wh-all-end" value="17:00" style="${inp}"></label>
+      <select id="wh-all-tz" style="${inp};max-width:190px">${whTzOptions("America/Chicago")}</select>
+      <button class="btn btn-outline" id="wh-all-btn" style="font-size:.78rem;padding:.3rem .7rem" onclick="whApplyAll()">Apply to everyone</button>
+    </div>
+    <div class="billing-tbl"><table>
+    <thead><tr><th>Name</th><th>Work days</th><th>Starts</th><th>Ends</th><th>Time zone</th><th>Reminder</th><th></th></tr></thead>
+    <tbody>${rows}</tbody></table></div>`;
+}
+async function whSave(id,fields,quiet){
+  const st=document.getElementById("wh-st-"+id); if(st&&!quiet){st.style.color="var(--mid)";st.textContent="Saving…";}
+  const r=await api({action:"update_employee",id,...fields});
+  const e=EMPS.find(x=>x.id===id);
+  if(r.ok&&e) Object.assign(e,fields);
+  if(st){st.style.color=r.ok?"var(--teal)":"#ef4444";st.textContent=r.ok?"✓ Saved":(r.error||"Didn't save");}
+  return r.ok;
+}
+function whToggleDay(id,d){
+  const e=EMPS.find(x=>x.id===id); if(!e) return;
+  let days=whDays(e); days=days.includes(d)?days.replace(d,""):days+d;
+  days=days.split("").sort().join("");
+  whSave(id,{work_days:days}).then(()=>{renderWorkHours();const st=document.getElementById("wh-st-"+id);if(st){st.style.color="var(--teal)";st.textContent="✓ Saved";}});
+}
+async function whApplyAll(){
+  const days=[...document.querySelectorAll("#wh-all-days input:checked")].map(i=>i.value).join("");
+  const f={work_days:days,day_start:document.getElementById("wh-all-start").value,day_end:document.getElementById("wh-all-end").value||"17:00",timezone:document.getElementById("wh-all-tz").value};
+  const people=EMPS.filter(e=>e.active!==false&&e.active!==0&&e.status!=="inactive");
+  if(!confirm(`Set these hours for all ${people.length} people? You can still change anyone afterward.`)) return;
+  let ok=0; for(const e of people){ if(await whSave(e.id,{...f},true)) ok++; }
+  renderWorkHours();
+  showToast(ok===people.length?`Updated ${ok} people.`:`Updated ${ok} of ${people.length} — try again for the rest.`);
+}
+
 
 async function assignManager(empId,mgrId){
   try{

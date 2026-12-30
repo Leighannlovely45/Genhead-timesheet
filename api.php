@@ -195,9 +195,10 @@ $ROLE_RULES += ['add_project'=>['admin','hr','manager'], 'archive_project'=>['ad
 if (in_array($action, ['create_test_admin', 'set_pin', 'verify_pin', 'upsert_time', 'fire_webhook'], true)) {
     http_response_code(410); echo json_encode(['success' => false, 'error' => 'This action has been removed.']); exit;
 }
+function sort_digits(&$s) { $a = str_split($s); sort($a); $s = implode('', array_filter($a, 'strlen')); }
 // ── END-OF-DAY REMINDERS ──────────────────────────────────────────────
 // A scheduled job calls this every 30 minutes with the key the deploy puts in reminders_key.php.
-// Anyone whose workday just ended (their own time zone, Mon–Fri) with no hours logged today and no
+// Anyone whose workday just ended (their own time zone, on their work days) with no hours logged today and no
 // running timer gets one reminder through the Notification webhook (event timesheet_reminder).
 if ($action === 'run_reminders') {
     $keyFile = __DIR__ . '/reminders_key.php';
@@ -211,7 +212,8 @@ if ($action === 'run_reminders') {
     $base = 'https://timesheet.genhead.com/';
     foreach ($users as $u) {
         $now = new DateTime('now', userTz($u));
-        if ((int)$now->format('N') > 5) { $skipped++; continue; }                  // weekends
+        $days = ($u['work_days'] ?? null) === null ? '12345' : (string)$u['work_days'];
+        if (strpos($days, $now->format('N')) === false) { $skipped++; continue; }  // not one of their work days
         $end = DateTime::createFromFormat('Y-m-d H:i', $now->format('Y-m-d') . ' ' . ($u['day_end'] ?: '17:00'), userTz($u));
         if (!$end || $now < $end || $now->getTimestamp() > $end->getTimestamp() + 2 * 3600) { $skipped++; continue; }   // within 2h after day end
         $today = $now->format('Y-m-d');
@@ -1947,7 +1949,7 @@ if ($method === 'GET') {
 
     if ($action === 'load') {
         $db = getDB();
-        $employees = $db->query("SELECT id, ghl_contact_id, name, email, role, pin_set, password_set, rate, status, delegate_to, added_from_ghl, manager_id, COALESCE(is_gm,0) AS is_gm, timezone, day_end, COALESCE(reminders_on,1) AS reminders_on FROM users WHERE status = 'active' ORDER BY name")->fetchAll();
+        $employees = $db->query("SELECT id, ghl_contact_id, name, email, role, pin_set, password_set, rate, status, delegate_to, added_from_ghl, manager_id, COALESCE(is_gm,0) AS is_gm, timezone, day_start, day_end, COALESCE(work_days,'12345') AS work_days, COALESCE(reminders_on,1) AS reminders_on FROM users WHERE status = 'active' ORDER BY name")->fetchAll();
         $settings = [];
         foreach ($db->query("SELECT `key`, `value` FROM settings")->fetchAll() as $row) {
             $settings[$row['key']] = $row['value'];
@@ -1985,6 +1987,11 @@ if ($method === 'GET') {
                 'active'         => $e['status'] === 'active',
                 'added_from_ghl' => (bool)$e['added_from_ghl'],
                 'manager_id'     => $e['manager_id'],
+                'timezone'       => $e['timezone'] ?: 'America/Chicago',
+                'day_start'      => $e['day_start'],
+                'day_end'        => $e['day_end'] ?: '17:00',
+                'work_days'      => (string)$e['work_days'],
+                'reminders_on'   => (int)$e['reminders_on'],
             ];
         }, $employees);
         echo json_encode(['success' => true, 'data' => ['employees' => $formatted, 'settings' => $settings], 'me' => publicUser($AUTH)]);
@@ -2909,6 +2916,8 @@ if (in_array($action, ['add_employee','add_manager','update_employee','assign_ma
         // Reminders: the person's time zone and when their workday ends
         if (isset($body['timezone']) && in_array((string)$body['timezone'], DateTimeZone::listIdentifiers(), true)) { $fields[] = 'timezone = ?'; $params[] = (string)$body['timezone']; }
         if (isset($body['day_end']) && preg_match('/^([01]\d|2[0-3]):[0-5]\d$/', (string)$body['day_end'])) { $fields[] = 'day_end = ?'; $params[] = (string)$body['day_end']; }
+        if (isset($body['day_start']) && preg_match('/^(([01]\d|2[0-3]):[0-5]\d)?$/', (string)$body['day_start'])) { $fields[] = 'day_start = ?'; $params[] = (string)$body['day_start'] ?: null; }
+        if (isset($body['work_days'])) { $wd = implode('', array_unique(array_filter(str_split(preg_replace('/[^1-7]/', '', (string)$body['work_days'])), 'strlen'))); sort_digits($wd); $fields[] = 'work_days = ?'; $params[] = $wd; }
         if (isset($body['reminders_on'])) { $fields[] = 'reminders_on = ?'; $params[] = !empty($body['reminders_on']) && $body['reminders_on'] !== '0' && $body['reminders_on'] !== 'false' ? 1 : 0; }
         // Password uses 'pw' param to avoid WAF keyword filter
         $pwVal = $body['pw'] ?? $body['mgr_pw'] ?? null;
@@ -3363,6 +3372,8 @@ if ($method === 'POST') {
         // Reminders: the person's time zone and when their workday ends
         if (isset($body['timezone']) && in_array((string)$body['timezone'], DateTimeZone::listIdentifiers(), true)) { $fields[] = 'timezone = ?'; $params[] = (string)$body['timezone']; }
         if (isset($body['day_end']) && preg_match('/^([01]\d|2[0-3]):[0-5]\d$/', (string)$body['day_end'])) { $fields[] = 'day_end = ?'; $params[] = (string)$body['day_end']; }
+        if (isset($body['day_start']) && preg_match('/^(([01]\d|2[0-3]):[0-5]\d)?$/', (string)$body['day_start'])) { $fields[] = 'day_start = ?'; $params[] = (string)$body['day_start'] ?: null; }
+        if (isset($body['work_days'])) { $wd = implode('', array_unique(array_filter(str_split(preg_replace('/[^1-7]/', '', (string)$body['work_days'])), 'strlen'))); sort_digits($wd); $fields[] = 'work_days = ?'; $params[] = $wd; }
         if (isset($body['reminders_on'])) { $fields[] = 'reminders_on = ?'; $params[] = !empty($body['reminders_on']) && $body['reminders_on'] !== '0' && $body['reminders_on'] !== 'false' ? 1 : 0; }
         if (isset($body['password']))    {
             $fields[] = 'password_hash = ?'; $params[] = password_hash($body['password'], PASSWORD_DEFAULT);

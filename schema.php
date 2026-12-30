@@ -3,7 +3,7 @@
 // Safe to run repeatedly: it only ADDS missing tables/columns. It never drops,
 // renames or changes existing data. Runs once per SCHEMA_VERSION, then skips.
 
-define('SCHEMA_VERSION', '2026-12-30.1');
+define('SCHEMA_VERSION', '2026-12-30.2');
 
 function ensureSchema($db) {
     static $done = false;
@@ -285,6 +285,9 @@ function ensureSchema($db) {
     $add('users', 'day_end',       "VARCHAR(5) NULL");
     $add('users', 'reminders_on',  "TINYINT(1) NOT NULL DEFAULT 1");
     $add('users', 'last_reminded', "DATE NULL");
+    // Work hours: when the day starts and which days they work (ISO weekday digits, 1 = Monday)
+    $add('users', 'day_start',     "VARCHAR(5) NULL");
+    $add('users', 'work_days',     "VARCHAR(7) NULL");
     try {
         if ($hasCol('users', 'password')) {
             $up = $db->prepare("UPDATE users SET password_hash = ?, password = NULL WHERE id = ?");
