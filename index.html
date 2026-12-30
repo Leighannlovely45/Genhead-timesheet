@@ -3695,7 +3695,9 @@ async function openTicket(id){
     </div>
     ${approveHTML(t,r)}
     <div style="padding:.85rem 1.25rem;border-bottom:1px solid var(--border)">
-      ${t.task_id?`<div style="font-size:.84rem">🔗 This request has a task. <a href="#" style="color:var(--teal)" onclick="event.preventDefault();document.getElementById('tk-panel').remove();_pmOpenTask(${t.task_id})">Open the task</a></div>`
+      ${t.task_id?`<div style="font-size:.84rem;display:flex;gap:.6rem;align-items:center;flex-wrap:wrap">🔗 This request has a task${t.logged_hours>0?` · <b>${Math.round(t.logged_hours*100)/100}h</b> logged`:" · no time logged yet"}.
+        <a href="#" style="color:var(--teal)" onclick="event.preventDefault();document.getElementById('tk-panel').remove();_pmOpenTask(${t.task_id})">Open the task</a>
+        ${t.client_id?`<button class="btn btn-primary" style="font-size:.74rem;padding:.25rem .7rem" onclick="tkStartTimer(${t.client_id},${t.task_id})">⏱ Start timer on this</button>`:""}</div>`
       :`<div style="font-size:.72rem;font-weight:600;color:var(--mid);text-transform:uppercase;letter-spacing:.05em;margin-bottom:.4rem">Make it a task</div>
         <div style="display:flex;gap:.5rem"><select id="tk-proj" style="${sel};flex:1">${(()=>{const sup=projects.find(pp=>pp.name==="Client Support"&&String(pp.client_id||"")===String(t.client_id||""));
           const top=`<option value="support">🎧 Client Support · ${escHtml(t.client_name||"No client")}${sup?"":" (new project, made for you)"}</option>`;
@@ -3890,6 +3892,12 @@ async function addTicketNote(id,pub){
   if(!r.success){showToast(r.error||"Couldn't save.");return;}
   showToast(pub?(r.emailed?`Reply sent and emailed to ${r.to}.`:"Reply saved and shown in the client's portal. The email couldn't be sent."):"Note saved.");
   await loadTickets(); if(_pm.view==="tickets")renderTickets(); openTicket(id);
+}
+async function tkStartTimer(clientId,taskId){
+  const r=await tmCall("timer_start",{client_id:clientId,task_id:taskId});
+  if(!r||!r.success){showToast((r&&r.error)||"Couldn't start the timer.");return;}
+  if(typeof tmApply==="function")tmApply(r); else if(typeof tmRefresh==="function")tmRefresh();
+  showToast(r.recorded_hours?`Timer switched to this ticket (${Math.round(r.recorded_hours*100)/100}h saved to the last one).`:"Timer started on this ticket. Stop it from the top bar.");
 }
 async function ticketToTask(id){
   const pid=(document.getElementById("tk-proj")||{}).value;

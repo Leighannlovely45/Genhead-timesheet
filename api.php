@@ -586,6 +586,17 @@ if ($action === 'submit_ticket' && $method === 'POST') {
     $shots = !empty($b['images']) ? saveTicketImages($db, $tid, $b['images'], (array)($b['image_names'] ?? [])) : 0;
     $t = ticketRow($db, $tid); $t['screenshots'] = $shots;
     ticketNote($db, $tid, null, $name, 'Request received from ' . $name . ($shots ? " with $shots screenshot" . ($shots > 1 ? 's' : '') : ''), 0, 1);
+    // The work becomes a task on the client's Client Support project, so time can be logged on it right away
+    // (requests to buy hours or about billing aren't work, so they don't get one)
+    if (!in_array($cat, ['hours', 'billing'], true)) {
+        try {
+            $spid = supportProjectFor($db, $t, 0);
+            if (ticketMakeTask($db, $t, $spid, 0, 'Client portal', 'Created automatically from support ticket ')) {
+                ticketNote($db, $tid, null, 'Timesheet', 'Task added to Client Support so time can be logged on it', 0, 1);
+                $t = ticketRow($db, $tid); $t['screenshots'] = $shots;
+            }
+        } catch (Exception $e) { error_log('auto task: ' . $e->getMessage()); }
+    }
     $staff = $db->query("SELECT id FROM users WHERE status = 'active' AND role IN ('admin','hr','manager')")->fetchAll(PDO::FETCH_COLUMN);
     ticketNotify($db, 'ticket', $t, $staff, 0, $client['name'], ($pri === 'urgent' ? 'URGENT · ' : '') . $subject);
     ticketHook('ticket_created', $t);
@@ -619,7 +630,8 @@ if ($action === 'load_tickets') {
     $db = getDB();
     $where = '1=1';   // the whole team sees every ticket
     $rows = $db->query("SELECT t.id, t.client_id, t.contact_name, t.category, t.priority, t.subject, t.status, t.assigned_to, t.task_id, t.created_at, t.updated_at, COALESCE(t.archived,0) AS archived,
-                               c.name AS client_name, u.name AS assigned_name, (SELECT COUNT(*) FROM ticket_files f WHERE f.ticket_id = t.id) AS file_count
+                               c.name AS client_name, u.name AS assigned_name, (SELECT COUNT(*) FROM ticket_files f WHERE f.ticket_id = t.id) AS file_count,
+                               (SELECT COALESCE(SUM(te.hours),0) FROM timesheet_entries te WHERE t.task_id IS NOT NULL AND te.task_id = t.task_id) AS logged_hours
                         FROM tickets t LEFT JOIN clients c ON c.id = t.client_id LEFT JOIN users u ON u.id = t.assigned_to
                         WHERE $where ORDER BY FIELD(t.status,'new','in_progress','waiting','resolved'), FIELD(t.priority,'urgent','normal','low'), t.id DESC LIMIT 500")->fetchAll();
     foreach ($rows as &$r) $r['number'] = ticketNo($r['id']);
@@ -630,6 +642,8 @@ if ($action === 'ticket_detail') {
     $db = getDB(); $t = ticketRow($db, (int)($_GET['id'] ?? 0));
     if (!$t || !canWorkTicket($AUTH, $t)) { echo json_encode(['success'=>false,'error'=>'Ticket not found']); exit; }
     unset($t['ip']); $t['number'] = ticketNo($t['id']);
+    $t['logged_hours'] = 0;
+    if (!empty($t['task_id'])) { $lh = $db->prepare("SELECT COALESCE(SUM(hours),0) FROM timesheet_entries WHERE task_id = ?"); $lh->execute([(int)$t['task_id']]); $t['logged_hours'] = round((float)$lh->fetchColumn(), 2); }
     $n = $db->prepare("SELECT id, user_id, user_name, note, is_public, is_activity, created_at FROM ticket_notes WHERE ticket_id = ? ORDER BY id"); $n->execute([(int)$t['id']]);
     $fq = $db->prepare("SELECT token, name, mime, size, width, height FROM ticket_files WHERE ticket_id = ? ORDER BY id"); $fq->execute([(int)$t['id']]);
     echo json_encode(['success'=>true,'ticket'=>$t,'notes'=>$n->fetchAll(),'files'=>$fq->fetchAll(),'rate'=>(float)(getSetting('support_hour_rate', '80') ?: 80),'can_approve'=>in_array($AUTH['role'], ['admin','hr'], true)]);
@@ -749,6 +763,10 @@ if ($action === 'update_ticket') {
     $uid = (int)$AUTH['id']; $who = $AUTH['name']; $changes = [];
     if (isset($_GET['status']) && array_key_exists($_GET['status'], $TICKET_STATUSES) && $_GET['status'] !== $t['status']) {
         $db->prepare("UPDATE tickets SET status = ?, resolved_at = ? WHERE id = ?")->execute([$_GET['status'], $_GET['status'] === 'resolved' ? date('Y-m-d H:i:s') : null, (int)$t['id']]);
+        if (!empty($t['task_id'])) {   // the task's stage follows the ticket
+            if ($_GET['status'] === 'resolved') $db->prepare("UPDATE tasks SET stage = 'done' WHERE id = ?")->execute([(int)$t['task_id']]);
+            elseif ($t['status'] === 'resolved') $db->prepare("UPDATE tasks SET stage = 'inprogress' WHERE id = ? AND stage = 'done'")->execute([(int)$t['task_id']]);
+        }
         ticketNote($db, $t['id'], $uid, $who, 'Status: ' . $TICKET_STATUSES[$_GET['status']], 0, 1); $changes[] = 'status';
     }
     if (isset($_GET['priority']) && array_key_exists($_GET['priority'], $TICKET_PRIORITY) && $_GET['priority'] !== $t['priority']) {
@@ -761,6 +779,10 @@ if ($action === 'update_ticket') {
             $an = null; if ($to) { $q = $db->prepare("SELECT name FROM users WHERE id = ? AND status = 'active'"); $q->execute([$to]); $an = $q->fetchColumn(); if (!$an) $to = null; }
             $db->prepare("UPDATE tickets SET assigned_to = ? WHERE id = ?")->execute([$to, (int)$t['id']]);
             ticketNote($db, $t['id'], $uid, $who, $to ? 'Assigned to ' . $an : 'Unassigned', 0, 1);
+            if (!empty($t['task_id'])) {   // the ticket's task follows the ticket
+                $db->prepare("UPDATE tasks SET assigned_to = ?, assigned_name = ? WHERE id = ? AND stage <> 'done'")->execute([$to, $an ?: null, (int)$t['task_id']]);
+                if ($to) { $pq = $db->prepare("SELECT project_id FROM tasks WHERE id = ?"); $pq->execute([(int)$t['task_id']]); if ($p0 = (int)$pq->fetchColumn()) addProjectMember($db, $p0, $to); }
+            }
             if ($to) {
                 ticketNotify($db, 'ticket_assigned', $t, [$to], $uid, $who, $t['subject']);
                 if ($to !== $uid) {
@@ -994,14 +1016,8 @@ if ($action === 'ticket_to_task') {
         $chk = taskRulesCheck($db, $AUTH, $pid, (int)$t['assigned_to'] ?: null);
         if ($chk !== true) { echo json_encode(['success'=>false,'error'=>$chk]); exit; }
     }
-    $desc = trim(ticketNo($t['id']) . ' from ' . ($t['contact_name'] ?: 'client') . "\n\n" . ($t['details'] ?? '') . ($t['link'] ? "\n\nLink: " . $t['link'] : ''));
-    $db->prepare("INSERT INTO tasks (project_id,title,description,assigned_to,assigned_name,priority,stage,billing_type,created_by) VALUES (?,?,?,?,?,?,?,?,?)")
-       ->execute([$pid, mb_substr('[' . ticketNo($t['id']) . '] ' . $t['subject'], 0, 255), $desc, $t['assigned_to'] ?: null, $t['assigned_name'] ?: null,
-                  $t['priority'] === 'urgent' ? 'high' : ($t['priority'] === 'low' ? 'low' : 'medium'), 'todo', $proj['billing_type'] ?: null, (int)$AUTH['id']]);
-    $taskId = (int)$db->lastInsertId();
-    if ($t['assigned_to']) addProjectMember($db, $pid, (int)$t['assigned_to']);
-    $db->prepare("INSERT INTO task_comments (task_id,user_id,user_name,comment,is_activity) VALUES (?,?,?,?,1)")->execute([$taskId, (int)$AUTH['id'], $AUTH['name'], 'Created from support ticket ' . ticketNo($t['id'])]);
-    $db->prepare("UPDATE tickets SET task_id = ?, status = IF(status = 'new', 'in_progress', status) WHERE id = ?")->execute([$taskId, (int)$t['id']]);
+    $taskId = ticketMakeTask($db, $t, $pid, (int)$AUTH['id'], $AUTH['name']);
+    $db->prepare("UPDATE tickets SET status = IF(status = 'new', 'in_progress', status) WHERE id = ?")->execute([(int)$t['id']]);
     ticketNote($db, $t['id'], (int)$AUTH['id'], $AUTH['name'], 'Turned into a task', 0, 1);
     echo json_encode(['success'=>true,'task_id'=>$taskId,'project_id'=>$pid]);
     exit;
@@ -1023,6 +1039,20 @@ function saveClientTeam($db, $cid, $ids) {
     $ids = teamIdList($ids);
     $db->prepare("UPDATE clients SET default_team = ? WHERE id = ?")->execute([$ids ? implode(',', $ids) : null, (int)$cid]);
     return true;
+}
+// A ticket's task: added to a project (Client Support by default) so the team can log time on it
+function ticketMakeTask($db, $t, $pid, $actorId, $actorName, $how = 'Created from support ticket ') {
+    $pb = $db->prepare("SELECT id, billing_type FROM projects WHERE id = ? AND status != 'archived'"); $pb->execute([(int)$pid]);
+    if (!($proj = $pb->fetch())) return 0;
+    $desc = trim(ticketNo($t['id']) . ' from ' . ($t['contact_name'] ?: 'client') . "\n\n" . ($t['details'] ?? '') . (!empty($t['link']) ? "\n\nLink: " . $t['link'] : ''));
+    $db->prepare("INSERT INTO tasks (project_id,title,description,assigned_to,assigned_name,priority,stage,billing_type,created_by) VALUES (?,?,?,?,?,?,?,?,?)")
+       ->execute([(int)$pid, mb_substr('[' . ticketNo($t['id']) . '] ' . $t['subject'], 0, 255), $desc, $t['assigned_to'] ?: null, $t['assigned_name'] ?? null,
+                  $t['priority'] === 'urgent' ? 'high' : ($t['priority'] === 'low' ? 'low' : 'medium'), 'todo', $proj['billing_type'] ?: null, $actorId ?: null]);
+    $taskId = (int)$db->lastInsertId();
+    if ($t['assigned_to']) addProjectMember($db, (int)$pid, (int)$t['assigned_to']);
+    $db->prepare("INSERT INTO task_comments (task_id,user_id,user_name,comment,is_activity) VALUES (?,?,?,?,1)")->execute([$taskId, $actorId ?: null, $actorName, $how . ticketNo($t['id'])]);
+    $db->prepare("UPDATE tickets SET task_id = ? WHERE id = ?")->execute([$taskId, (int)$t['id']]);
+    return $taskId;
 }
 function supportProjectFor($db, $t, $uid) {
     $cid = $t['client_id'] ? (int)$t['client_id'] : null;
@@ -1454,7 +1484,8 @@ function timerTarget($db, $uid, $clientId, $taskId) {
     $t = null;
     if ($taskId) {
         $q = $db->prepare("SELECT t.id, t.title, t.billing_type, p.id AS project_id, p.client_id, p.billing_type AS pbt FROM tasks t JOIN projects p ON p.id = t.project_id
-            WHERE t.id = ? AND (t.assigned_to = ? OR t.created_by = ? OR EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id = p.id AND pm.user_id = ?))");
+            WHERE t.id = ? AND (t.assigned_to = ? OR t.created_by = ? OR EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id = p.id AND pm.user_id = ?)
+                                OR EXISTS (SELECT 1 FROM tickets tk WHERE tk.task_id = t.id))");   // every ticket is open to the whole team
         $q->execute([$taskId, $uid, $uid, $uid]);
         $t = $q->fetch();
         if (!$t) return ['error' => "That task isn't on one of your projects."];
