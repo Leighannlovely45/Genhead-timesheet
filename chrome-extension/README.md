@@ -1,7 +1,8 @@
-# Genhead Time Tracker — v2.2
+# Genhead Time Tracker — v2.3
 
-Tracks the time you spend inside GenSuite client sub-accounts and adds it to your
-Genhead timesheet automatically.
+Tracks the time you spend inside GenSuite client sub-accounts and on client websites your
+Admin has mapped, and adds it to your Genhead timesheet automatically. Time on other sites
+goes to your private Unassigned tray for you to assign.
 
 ## Install (2 minutes)
 
@@ -42,12 +43,32 @@ Genhead timesheet automatically.
   labeled with its start time — and the task choice resets so it isn't assumed. Signing in
   also starts a new session. Shorter breaks continue the same line.
 
+## Website rules and the Unassigned tray (new in 2.3)
+
+- **Website rules:** an Admin maps sites to clients in the timesheet's **Clients** tab, for
+  example a Meta ad account (`business.facebook.com` + `act=123456`), a store's `wp-admin`,
+  or a Google Drive folder. Time on a matching page counts for that client, the same way
+  GenSuite sub-accounts do. The tracker picks up new rules within 10 minutes.
+- **Unassigned tray:** time on any other website is kept as *site, page title and minutes*
+  in your tray. Only you see it, and nothing reaches your timesheet until you assign it.
+  On your timesheet, open **Today's activity**, pick a client (and task) for each item, and
+  click **Add**, or **Dismiss** what wasn't work. The popup shows how much is unassigned today.
+- Browser pages (new tab, settings) and the timesheet itself are never tracked.
+
+## Time blocks
+
+Every stretch of tracked time is also saved with its start and end, plus which computer it
+came from (shown as e.g. *Chrome on Mac (ab12)*). **Today's activity → Timeline** shows your
+day block by block and warns when the same minutes were counted twice, for example on two
+computers. Your timesheet hours work the same as before.
+
 ## Badge on the icon
 
 | Badge | Meaning |
 | --- | --- |
-| green ● | Tracking automatically |
-| none | Paused / not in a client sub-account |
+| green ● | Tracking automatically for a client |
+| grey ● | Tracking to your Unassigned tray (site not matched to a client) |
+| none | Paused |
 | orange ! | Signed out — open the tracker and sign in |
 | red ! | Something needs attention (e.g. timesheet already submitted) — open the tracker |
 

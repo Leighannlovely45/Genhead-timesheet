@@ -179,7 +179,7 @@ $ROLE_RULES = [
     'set_setting'=>['admin','hr'], 'test_invite_webhook'=>['admin','hr'], 'test_submission_webhook'=>['admin','hr'],
     'test_decision_webhook'=>['admin','hr'], 'sync_clients'=>['admin','hr'], 'add_client'=>['admin','hr'],
     'update_client'=>['admin','hr'], 'clean_clients'=>['admin','hr'], 'deactivate_user'=>['admin','hr'],
-    'workload'=>['admin','hr','manager'], 'add_employee'=>['admin','hr'], 'add_manager'=>['admin','hr'], 'update_employee'=>['admin','hr'],
+    'workload'=>['admin','hr','manager'], 'load_domain_rules'=>['admin','hr'], 'save_domain_rule'=>['admin','hr'], 'delete_domain_rule'=>['admin','hr'], 'save_client_email_domains'=>['admin','hr'], 'add_employee'=>['admin','hr'], 'add_manager'=>['admin','hr'], 'update_employee'=>['admin','hr'],
     'remove_employee'=>['admin','hr'], 'toggle_active'=>['admin','hr'], 'assign_manager'=>['admin','hr'],
     'hr_override'=>['admin','hr'], 'flag_discrepancy'=>['admin','hr','manager'], 'set_delegate'=>['admin','hr','manager'],
     'proxy_webhook'=>['admin','hr'], 'schema_report'=>['admin'], 'ext_link_location'=>['admin','hr'], 'ext_rename_client'=>['admin','hr'],
@@ -1210,6 +1210,14 @@ function nameLooksLikeId($name, $loc = '') {
     if ($loc !== '' && strcasecmp($n, $loc) === 0) return true;
     return (bool)preg_match('/^(?=.*\d)(?=.*[A-Za-z])[A-Za-z0-9]{15,}$/', $n);
 }
+// The tracker's client for a sub-account ID, or for a website rule ("rule:<id>")
+function clientForTracking($db, $loc) {
+    if (preg_match('/^rule:(\d+)$/', (string)$loc, $rm)) {
+        $rq = $db->prepare("SELECT c.id, c.name, c.billable FROM domain_rules r JOIN clients c ON c.id = r.client_id WHERE r.id = ? AND r.active = 1 AND c.active = 1");
+        $rq->execute([(int)$rm[1]]); return $rq->fetch() ?: null;
+    }
+    return clientByLocation($db, $loc);
+}
 function clientByLocation($db, $loc) {
     if (!$loc) return null;
     foreach (['location_id', 'ghl_contact_id'] as $col) {
@@ -1256,7 +1264,7 @@ if ($action === 'ext_context') {
     $uid = (int)$AUTH['id'];
     $loc = trim($_GET['location_id'] ?? '');
     $date = preg_match('/^\d{4}-\d{2}-\d{2}$/', $_GET['date'] ?? '') ? $_GET['date'] : date('Y-m-d');
-    $client = clientByLocation($db, $loc);
+    $client = clientForTracking($db, $loc);
     $tasks = [];
     if ($client) {
         $st = $db->prepare("SELECT t.id, t.title, t.stage, t.estimated_hours, p.id AS project_id, p.name AS project_name,
@@ -1339,6 +1347,7 @@ if ($action === 'ext_track' && $method === 'POST') {
     $raw = json_decode(file_get_contents('php://input'), true) ?: [];
     $items = $raw['items'] ?? [];
     if (!is_array($items) || count($items) > 200) { echo json_encode(['success'=>false,'error'=>'Bad request']); exit; }
+    $device = cleanDevice($raw['device'] ?? '') ?: 'Chrome extension';
     $us = $db->prepare("SELECT rate FROM users WHERE id = ?"); $us->execute([$uid]); $rate = (float)$us->fetchColumn();
     $results = [];
     foreach ($items as $it) {
@@ -1363,7 +1372,7 @@ if ($action === 'ext_track' && $method === 'POST') {
             if ($t = $tk->fetch()) { $projectId = (int)$t['project_id']; $billingType = $t['billing_type'] ?: $t['pbt']; $deliverable = $t['title']; }
             else { $taskId = null; }
         }
-        $client = clientByLocation($db, $loc);
+        $client = clientForTracking($db, $loc);          // a sub-account, or a website rule the admin mapped to a client
         if (!$billingType) $billingType = ($client && (string)$client['billable'] === '0') ? 'nonbillable' : 'billable';
         if (!in_array($billingType, ['billable','nonbillable','marketing','growth'])) $billingType = 'billable';
 
@@ -1409,6 +1418,12 @@ if ($action === 'ext_track' && $method === 'POST') {
                       total_pay = (SELECT COALESCE(SUM(hours * pay_rate),0) FROM timesheet_entries WHERE timesheet_id = ?) WHERE id = ?")
            ->execute([$sheetId, $sheetId, $sheetId]);
         tsUnlock($db, $lk);
+        // The actual blocks of time (start/end) behind this line
+        foreach (array_slice((array)($it['segs'] ?? []), 0, 300) as $sg) {
+            if (!is_array($sg) || count($sg) < 2) continue;
+            $a = (int)floor($sg[0] / 1000); $b = (int)floor($sg[1] / 1000);
+            if ($b - $a >= 1 && $b - $a <= 86400) logTimeEntry($db, $uid, $a, $b, 'tracker', $device, $key, $clientId, $taskId, $deliverable !== '' ? $deliverable : ($client ? $client['name'] : $label), $date);
+        }
         $results[] = ['key'=>$key,'ok'=>true,'hours'=>$hours,'client'=>$client ? $client['name'] : null,'linked'=>(bool)$client];
     }
     echo json_encode(['success'=>true,'results'=>$results]);
@@ -1454,8 +1469,9 @@ function timerTarget($db, $uid, $clientId, $taskId) {
 }
 // Add [from, to) seconds to the timesheet, split at midnight in the person's time zone.
 // Returns ['ok'=>bool, 'hours'=>added, 'error'=>..., 'locked'=>bool]
-function timerRecord($db, $u, $target, $note, $from, $to) {
+function timerRecord($db, $u, $target, $note, $from, $to, $opt = []) {
     $uid = (int)$u['id']; $tz = userTz($u);
+    $opt += ['loc' => 'timer:', 'source' => 'timer', 'device' => '', 'entries' => true, 'key' => ''];
     if ($to - $from < 30) return ['ok' => true, 'hours' => 0];   // under 30 seconds: nothing to add
     // Split into days first so a locked period is caught before anything is written
     $parts = []; $cur = $from;
@@ -1463,7 +1479,7 @@ function timerRecord($db, $u, $target, $note, $from, $to) {
         $d = (new DateTime('@' . $cur))->setTimezone($tz);
         $next = (clone $d)->setTime(0, 0)->modify('+1 day')->getTimestamp();
         $end = min($to, $next);
-        $parts[] = [$d->format('Y-m-d'), $end - $cur];
+        $parts[] = [$d->format('Y-m-d'), $end - $cur, $cur, $end];
         $cur = $end;
     }
     $clientId = (int)$target['client']['id']; $taskId = $target['task'] ? (int)$target['task']['id'] : null;
@@ -1471,7 +1487,7 @@ function timerRecord($db, $u, $target, $note, $from, $to) {
     $bt = $target['billing_type']; $billable = in_array($bt, ['billable','growth'], true) ? 1 : 0;
     $note = trim((string)$note);
     $added = 0;
-    foreach ($parts as [$date, $secs]) {
+    foreach ($parts as [$date, $secs, $pFrom, $pTo]) {
         $per = periodForDate($date);
         if (!$per) return ['ok' => false, 'error' => "$date isn't in a pay period.", 'hours' => $added];
         $lk = tsLock($db, $uid, $per['period']);
@@ -1491,7 +1507,7 @@ function timerRecord($db, $u, $target, $note, $from, $to) {
             $sheetId = (int)$db->lastInsertId();
         } else $sheetId = (int)$sheet['id'];
         $hours = round($secs / 3600, 4);
-        $loc = 'timer:' . $clientId;
+        $loc = $opt['loc'] . $clientId;
         $f = $db->prepare("SELECT id, ext_tracked, ext_adjust, deliverable FROM timesheet_entries WHERE timesheet_id = ? AND day_index = ? AND source = 'extension' AND ext_location = ? AND task_id <=> ? LIMIT 1");
         $f->execute([$sheetId, $per['day'], $loc, $taskId]);
         if ($line = $f->fetch()) {
@@ -1510,10 +1526,27 @@ function timerRecord($db, $u, $target, $note, $from, $to) {
         $db->prepare("UPDATE timesheets SET total_hours = (SELECT COALESCE(SUM(hours),0) FROM timesheet_entries WHERE timesheet_id = ?),
                       total_pay = (SELECT COALESCE(SUM(hours * pay_rate),0) FROM timesheet_entries WHERE timesheet_id = ?) WHERE id = ?")->execute([$sheetId, $sheetId, $sheetId]);
         tsUnlock($db, $lk);
+        if ($opt['entries']) logTimeEntry($db, $uid, $pFrom, $pTo, $opt['source'], $opt['device'], $opt['key'], $clientId, $taskId, $note !== '' ? $note : ($target['task'] ? $target['task']['title'] : ''), $date);
         $added += $hours;
     }
     return ['ok' => true, 'hours' => round($added, 4)];
 }
+// ── TIME ENTRIES: one row per block of work with its start and end ──────────
+// The same block sent again (the tracker resends running totals) updates its row instead of adding one.
+function logTimeEntry($db, $uid, $from, $to, $source, $device, $key, $clientId, $taskId, $label, $localDate) {
+    $from = (int)$from; $to = (int)$to;
+    if ($to <= $from || !preg_match('/^\d{4}-\d{2}-\d{2}$/', (string)$localDate)) return;
+    try {
+        $db->prepare("INSERT INTO time_entries (user_id, start_at, end_at, seconds, source, device, ext_key, client_id, task_id, label, local_date)
+                      VALUES (?,?,?,?,?,?,?,?,?,?,?)
+                      ON DUPLICATE KEY UPDATE end_at = GREATEST(end_at, VALUES(end_at)), seconds = GREATEST(end_at, VALUES(end_at)) - start_at,
+                      client_id = VALUES(client_id), task_id = VALUES(task_id), label = VALUES(label)")
+           ->execute([(int)$uid, $from, $to, $to - $from, substr((string)$source, 0, 16), mb_substr((string)$device, 0, 80), mb_substr((string)$key, 0, 190),
+                      $clientId ?: null, $taskId ?: null, mb_substr((string)$label, 0, 255), $localDate]);
+    } catch (Exception $e) { error_log('time entry: ' . $e->getMessage()); }
+}
+function timerDevice($run) { return (($run['source'] ?? '') === 'extension') ? 'Timer (Chrome extension)' : 'Timer (timesheet page)'; }
+function cleanDevice($v) { return mb_substr(trim(preg_replace('/[^\p{L}\p{N} ()._\-·]/u', '', (string)$v)), 0, 80); }
 function timerState($db, $u) {
     $q = $db->prepare("SELECT tm.*, c.name AS client_name, t.title AS task_title, p.name AS project_name FROM timers tm
         LEFT JOIN clients c ON c.id = tm.client_id LEFT JOIN tasks t ON t.id = tm.task_id LEFT JOIN projects p ON p.id = t.project_id WHERE tm.user_id = ?");
@@ -1532,6 +1565,370 @@ function timerState($db, $u) {
             'now' => time(), 'today' => $today, 'today_hours' => $todayHours, 'timezone' => userTz($u)->getName(),
             'idle_minutes' => max(3, min(120, (int)(getSetting('idle_prompt_minutes', '10') ?: 10)))];
 }
+// Changes here only by POST
+if (in_array($action, ['save_domain_rule','delete_domain_rule','save_client_email_domains','tray_assign','tray_dismiss','calendar_accept','calendar_dismiss','set_calendar','ext_tray'], true) && $method !== 'POST') {
+    http_response_code(405); echo json_encode(['success' => false, 'error' => 'Please refresh the page and try again.']); exit;
+}
+// ═══ WEBSITE RULES · UNASSIGNED TRAY · CALENDAR · DAY TIMELINE ═════════════════════════════
+function cleanHost($v) {
+    $v = strtolower(trim((string)$v));
+    $v = preg_replace('#^[a-z]+://#', '', $v);
+    $v = preg_replace('#[/?\#].*$#', '', $v);
+    $v = preg_replace('#:\d+$#', '', $v);
+    $v = preg_replace('/^www\./', '', $v);
+    return preg_match('/^([a-z0-9-]+\.)+[a-z]{2,}$/', $v) ? $v : '';
+}
+function cleanDomains($v) {
+    $out = [];
+    foreach (preg_split('/[\s,;]+/', strtolower((string)$v)) as $d) {
+        $d = ltrim(trim($d), '@'); if (strpos($d, '@') !== false) $d = substr($d, strrpos($d, '@') + 1);
+        $d = cleanHost($d); if ($d && !in_array($d, $out, true)) $out[] = $d;
+    }
+    return implode(', ', array_slice($out, 0, 20));
+}
+function activityMe($db) {
+    global $AUTH;
+    $q = $db->prepare("SELECT * FROM users WHERE id = ?"); $q->execute([(int)$AUTH['id']]); return $q->fetch();
+}
+function activityIn() {
+    global $method;
+    return $method === 'POST' ? (json_decode(file_get_contents('php://input'), true) ?: []) : $_GET;
+}
+// Guess a client from a page title or site name: an active client whose name appears in it
+function guessClient($clients, $text) {
+    $text = mb_strtolower((string)$text); $best = null;
+    foreach ($clients as $c) {
+        $n = mb_strtolower(trim((string)$c['name']));
+        if (mb_strlen($n) >= 4 && mb_strpos($text, $n) !== false && (!$best || mb_strlen($n) > mb_strlen($best['name']))) $best = $c;
+    }
+    return $best;
+}
+
+// ── Website rules (Admin/HR manage; the extension reads the active ones) ──
+if ($action === 'ext_rules') {
+    $db = getDB();
+    $rows = $db->query("SELECT r.id, r.name, r.match_host AS host, r.match_text AS text, c.name AS client FROM domain_rules r JOIN clients c ON c.id = r.client_id AND c.active = 1
+                        WHERE r.active = 1 ORDER BY LENGTH(COALESCE(r.match_text,'')) DESC, LENGTH(r.match_host) DESC")->fetchAll();
+    foreach ($rows as &$r) $r['id'] = (int)$r['id']; unset($r);
+    echo json_encode(['success' => true, 'rules' => $rows]); exit;
+}
+if ($action === 'load_domain_rules') {
+    $db = getDB();
+    $rules = $db->query("SELECT r.*, c.name AS client_name FROM domain_rules r LEFT JOIN clients c ON c.id = r.client_id ORDER BY c.name, r.match_host")->fetchAll();
+    $doms = $db->query("SELECT id, name, email_domains FROM clients WHERE active = 1 ORDER BY name")->fetchAll();
+    echo json_encode(['success' => true, 'rules' => $rules, 'clients' => $doms]); exit;
+}
+if ($action === 'save_domain_rule') {
+    $db = getDB(); $in = activityIn();
+    $host = cleanHost($in['match_host'] ?? '');
+    if (!$host) { echo json_encode(['success' => false, 'error' => 'Enter a website, like business.facebook.com or acmestore.com.']); exit; }
+    $text = mb_substr(trim((string)($in['match_text'] ?? '')), 0, 190) ?: null;
+    $cid = (int)($in['client_id'] ?? 0);
+    $c = $db->prepare("SELECT id FROM clients WHERE id = ? AND active = 1"); $c->execute([$cid]);
+    if (!$c->fetchColumn()) { echo json_encode(['success' => false, 'error' => 'Pick a client.']); exit; }
+    $name = mb_substr(trim((string)($in['name'] ?? '')), 0, 120) ?: null;
+    $active = isset($in['active']) ? (!empty($in['active']) && $in['active'] !== '0' ? 1 : 0) : 1;
+    $id = (int)($in['id'] ?? 0);
+    if ($id) $db->prepare("UPDATE domain_rules SET name=?, match_host=?, match_text=?, client_id=?, active=? WHERE id=?")->execute([$name, $host, $text, $cid, $active, $id]);
+    else { $db->prepare("INSERT INTO domain_rules (name, match_host, match_text, client_id, active, created_by) VALUES (?,?,?,?,?,?)")->execute([$name, $host, $text, $cid, $active, (int)$AUTH['id']]); $id = (int)$db->lastInsertId(); }
+    echo json_encode(['success' => true, 'id' => $id, 'match_host' => $host]); exit;
+}
+if ($action === 'delete_domain_rule') {
+    $db = getDB(); $in = activityIn();
+    $db->prepare("DELETE FROM domain_rules WHERE id = ?")->execute([(int)($in['id'] ?? 0)]);
+    echo json_encode(['success' => true]); exit;
+}
+if ($action === 'save_client_email_domains') {
+    $db = getDB(); $in = activityIn();
+    $d = cleanDomains($in['email_domains'] ?? '');
+    $db->prepare("UPDATE clients SET email_domains = ? WHERE id = ?")->execute([$d ?: null, (int)($in['client_id'] ?? 0)]);
+    echo json_encode(['success' => true, 'email_domains' => $d]); exit;
+}
+
+// ── Unassigned tray: the extension sends running totals per day + site + page title ──
+if ($action === 'ext_tray' && $method === 'POST') {
+    $db = getDB(); $uid = (int)$AUTH['id']; $in = activityIn();
+    $device = cleanDevice($in['device'] ?? '') ?: 'Chrome extension';
+    $items = $in['items'] ?? [];
+    if (!is_array($items) || count($items) > 300) { echo json_encode(['success' => false, 'error' => 'Bad request']); exit; }
+    $res = [];
+    $up = $db->prepare("INSERT INTO tray_items (user_id, item_key, local_date, domain, title, device, seconds, segs) VALUES (?,?,?,?,?,?,?,?)
+                        ON DUPLICATE KEY UPDATE seconds = GREATEST(seconds, VALUES(seconds)), segs = VALUES(segs), title = VALUES(title)");
+    foreach ($items as $it) {
+        $key = (string)($it['key'] ?? '');
+        $date = (string)($it['date'] ?? ''); $dom = cleanHost($it['domain'] ?? '');
+        if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $date) || !$dom) { $res[] = ['key' => $key, 'ok' => false]; continue; }
+        $title = mb_substr(trim((string)($it['title'] ?? '')), 0, 255);
+        $secs = max(0, min(86400, (int)($it['seconds'] ?? 0)));
+        $segs = [];
+        foreach (array_slice((array)($it['segs'] ?? []), 0, 200) as $sg) if (is_array($sg) && count($sg) >= 2 && $sg[1] > $sg[0]) $segs[] = [(int)$sg[0], (int)$sg[1]];
+        $up->execute([$uid, sha1("$uid|$date|$dom|$title|$device"), $date, $dom, $title, $device, $secs, json_encode($segs)]);
+        $res[] = ['key' => $key, 'ok' => true];
+    }
+    echo json_encode(['success' => true, 'results' => $res]); exit;
+}
+if ($action === 'load_tray') {
+    $db = getDB(); $me = activityMe($db); $uid = (int)$me['id'];
+    $today = (new DateTime('now', userTz($me)))->format('Y-m-d');
+    $date = cleanDate($_GET['date'] ?? '');
+    $from = $date ?: date('Y-m-d', strtotime($today . ' -6 days')); $to = $date ?: $today;
+    $q = $db->prepare("SELECT id, local_date, domain, title, device, seconds, handled_seconds FROM tray_items WHERE user_id = ? AND local_date BETWEEN ? AND ? AND seconds - handled_seconds >= 60
+                       ORDER BY local_date DESC, seconds - handled_seconds DESC LIMIT 300");
+    $q->execute([$uid, $from, $to]);
+    $clients = $db->query("SELECT id, name FROM clients WHERE active = 1")->fetchAll();
+    $out = [];
+    foreach ($q->fetchAll() as $r) {
+        $g = guessClient($clients, $r['title'] . ' ' . $r['domain']);
+        $out[] = ['id' => (int)$r['id'], 'date' => $r['local_date'], 'domain' => $r['domain'], 'title' => $r['title'], 'device' => $r['device'],
+                  'seconds' => (int)$r['seconds'] - (int)$r['handled_seconds'], 'suggested_client_id' => $g ? (int)$g['id'] : null];
+    }
+    echo json_encode(['success' => true, 'items' => $out, 'today' => $today]); exit;
+}
+if ($action === 'tray_assign' || $action === 'tray_dismiss') {
+    $db = getDB(); $me = activityMe($db); $uid = (int)$me['id']; $in = activityIn();
+    $q = $db->prepare("SELECT * FROM tray_items WHERE id = ? AND user_id = ?"); $q->execute([(int)($in['id'] ?? 0), $uid]);
+    $item = $q->fetch();
+    if (!$item) { echo json_encode(['success' => false, 'error' => 'That item is gone — refresh and try again.']); exit; }
+    $open = (int)$item['seconds'] - (int)$item['handled_seconds'];
+    if ($action === 'tray_dismiss') {
+        $db->prepare("UPDATE tray_items SET handled_seconds = seconds WHERE id = ?")->execute([(int)$item['id']]);
+        echo json_encode(['success' => true]); exit;
+    }
+    if ($open < 60) { echo json_encode(['success' => false, 'error' => 'Nothing left to add from this item.']); exit; }
+    $target = timerTarget($db, $uid, $in['client_id'] ?? 0, $in['task_id'] ?? 0);
+    if (isset($target['error'])) { echo json_encode(['success' => false, 'error' => $target['error']]); exit; }
+    // Place the time on the item's own day (the timesheet line); the real blocks become time entries
+    $tz = userTz($me);
+    $dayStart = (new DateTime($item['local_date'] . ' 00:00:00', $tz))->getTimestamp();
+    $segs = json_decode((string)$item['segs'], true) ?: [];
+    $lastEnd = $segs ? (int)floor(end($segs)[1] / 1000) : $dayStart + 12 * 3600;
+    $to = min(max($lastEnd, $dayStart + $open), $dayStart + 86399); $from = $to - $open;
+    $note = mb_substr(trim((string)($in['note'] ?? '')), 0, 255);
+    if ($note === '') $note = trim(($item['title'] ? $item['title'] . ' · ' : '') . $item['domain']);
+    $r = timerRecord($db, $me, $target, $note, $from, $to, ['loc' => 'tray:', 'source' => 'tray', 'device' => $item['device'], 'entries' => false]);
+    if (!$r['ok']) { echo json_encode(['success' => false] + $r); exit; }
+    foreach ($segs as $sg) logTimeEntry($db, $uid, (int)floor($sg[0] / 1000), (int)floor($sg[1] / 1000), 'tray', $item['device'], 'tray:' . $item['id'],
+                                         (int)$target['client']['id'], $target['task'] ? (int)$target['task']['id'] : null, $note, $item['local_date']);
+    $db->prepare("UPDATE tray_items SET handled_seconds = ? WHERE id = ?")->execute([(int)$item['seconds'], (int)$item['id']]);
+    echo json_encode(['success' => true, 'hours' => $r['hours']]); exit;
+}
+
+// ── Calendar: each person's private feed address (Google or Outlook) ──
+function calendarHostOk($url) {
+    $p = parse_url((string)$url);
+    if (!$p || strtolower($p['scheme'] ?? '') !== 'https' || empty($p['host'])) return false;
+    return in_array(strtolower($p['host']), ['calendar.google.com', 'outlook.office365.com', 'outlook.office.com', 'outlook.live.com'], true);
+}
+function calendarFetch($url) {
+    $cache = sys_get_temp_dir() . '/gh_cal_' . sha1($url) . '.ics';
+    if (is_file($cache) && time() - filemtime($cache) < 600) return file_get_contents($cache);
+    $ch = curl_init($url);
+    curl_setopt_array($ch, [CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 15, CURLOPT_FOLLOWLOCATION => false, CURLOPT_SSL_VERIFYPEER => true,
+                            CURLOPT_PROTOCOLS => CURLPROTO_HTTPS, CURLOPT_MAXFILESIZE => 8 * 1024 * 1024, CURLOPT_USERAGENT => 'Genhead Timesheet']);
+    $body = curl_exec($ch); $code = curl_getinfo($ch, CURLINFO_HTTP_CODE); curl_close($ch);
+    if ($code !== 200 || !is_string($body) || strpos($body, 'BEGIN:VCALENDAR') === false) return null;
+    @file_put_contents($cache, $body);
+    return $body;
+}
+const WIN_TZ = ['Eastern Standard Time' => 'America/New_York', 'Central Standard Time' => 'America/Chicago', 'Mountain Standard Time' => 'America/Denver',
+    'US Mountain Standard Time' => 'America/Phoenix', 'Pacific Standard Time' => 'America/Los_Angeles', 'SA Pacific Standard Time' => 'America/Bogota',
+    'Central Standard Time (Mexico)' => 'America/Mexico_City', 'E. South America Standard Time' => 'America/Sao_Paulo', 'GMT Standard Time' => 'Europe/London',
+    'Singapore Standard Time' => 'Asia/Manila', 'India Standard Time' => 'Asia/Kolkata', 'Pakistan Standard Time' => 'Asia/Karachi', 'UTC' => 'UTC', 'Coordinated Universal Time' => 'UTC'];
+function icsTime($val, $params, $fallbackTz) {
+    $allDay = (isset($params['VALUE']) && $params['VALUE'] === 'DATE') || preg_match('/^\d{8}$/', $val);
+    if ($allDay) return [null, true];
+    $tz = $fallbackTz;
+    if (substr($val, -1) === 'Z') { $tz = new DateTimeZone('UTC'); $val = substr($val, 0, -1); }
+    elseif (!empty($params['TZID'])) {
+        $id = trim($params['TZID'], '"'); $id = WIN_TZ[$id] ?? $id;
+        try { $tz = new DateTimeZone($id); } catch (Exception $e) { $tz = $fallbackTz; }
+    }
+    $d = DateTime::createFromFormat('Ymd\THis', substr($val, 0, 15), $tz);
+    return [$d ?: null, false];
+}
+function icsDuration($v) {
+    if (!preg_match('/^P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/', $v, $m)) return 0;
+    return ((int)($m[1] ?? 0)) * 604800 + ((int)($m[2] ?? 0)) * 86400 + ((int)($m[3] ?? 0)) * 3600 + ((int)($m[4] ?? 0)) * 60 + ((int)($m[5] ?? 0));
+}
+// Events that overlap one local day: [{key, uid, title, start, end, guests:[emails], declined}]
+function calendarDay($ics, $date, DateTimeZone $tz, $myEmail) {
+    $ics = preg_replace("/\r?\n[ \t]/", '', str_replace("\r\n", "\n", $ics));
+    $dayA = (new DateTime("$date 00:00:00", $tz))->getTimestamp(); $dayB = $dayA + 86400;
+    $events = []; $over = [];
+    if (!preg_match_all('/BEGIN:VEVENT\n(.*?)\nEND:VEVENT/s', $ics, $blocks)) return [];
+    foreach ($blocks[1] as $blk) {
+        $e = ['attendees' => [], 'exdate' => []];
+        foreach (explode("\n", $blk) as $line) {
+            if (!preg_match('/^([A-Z-]+)((?:;[^:]*)?):(.*)$/', $line, $m)) continue;
+            $params = [];
+            foreach (array_filter(explode(';', ltrim($m[2], ';'))) as $p) { $kv = explode('=', $p, 2); if (count($kv) === 2) $params[strtoupper($kv[0])] = $kv[1]; }
+            $name = $m[1]; $val = $m[3];
+            if ($name === 'ATTENDEE') $e['attendees'][] = ['email' => strtolower(preg_replace('/^mailto:/i', '', $val)), 'partstat' => strtoupper($params['PARTSTAT'] ?? '')];
+            elseif ($name === 'EXDATE') { foreach (explode(',', $val) as $x) { [$xd] = icsTime($x, $params, $tz); if ($xd) $e['exdate'][] = $xd->getTimestamp(); } }
+            elseif (in_array($name, ['DTSTART','DTEND','RECURRENCE-ID'], true)) $e[$name] = icsTime($val, $params, $tz);
+            else $e[$name] = $val;
+        }
+        if (empty($e['DTSTART']) || $e['DTSTART'][1] || !$e['DTSTART'][0]) continue;   // all-day or no start
+        if (strtoupper($e['STATUS'] ?? '') === 'CANCELLED') continue;
+        $start = $e['DTSTART'][0]->getTimestamp();
+        $len = !empty($e['DTEND'][0]) ? $e['DTEND'][0]->getTimestamp() - $start : icsDuration($e['DURATION'] ?? '');
+        if ($len <= 0 || $len > 86400) continue;
+        $uid = (string)($e['UID'] ?? sha1($blk));
+        $base = ['uid' => $uid, 'title' => str_replace(['\\,', '\\;', '\\n', '\\N'], [',', ';', ' ', ' '], (string)($e['SUMMARY'] ?? '(no title)')),
+                 'attendees' => $e['attendees'], 'organizer' => strtolower(preg_replace('/^mailto:/i', '', (string)($e['ORGANIZER'] ?? '')))];
+        if (!empty($e['RECURRENCE-ID'][0])) { $over[$uid . '|' . $e['RECURRENCE-ID'][0]->getTimestamp()] = $base + ['start' => $start, 'end' => $start + $len]; continue; }
+        $occ = [];
+        if (empty($e['RRULE'])) $occ[] = $start;
+        else {
+            $r = []; foreach (explode(';', $e['RRULE']) as $p) { $kv = explode('=', $p, 2); if (count($kv) === 2) $r[strtoupper($kv[0])] = $kv[1]; }
+            $freq = $r['FREQ'] ?? ''; $int = max(1, (int)($r['INTERVAL'] ?? 1)); $count = isset($r['COUNT']) ? (int)$r['COUNT'] : null;
+            $until = null; if (!empty($r['UNTIL'])) { [$ud] = icsTime($r['UNTIL'], [], $tz); $until = $ud ? $ud->getTimestamp() : (preg_match('/^\d{8}$/', $r['UNTIL']) ? (new DateTime($r['UNTIL'] . ' 23:59:59', $tz))->getTimestamp() : null); }
+            $byday = !empty($r['BYDAY']) ? array_map(fn($x) => substr($x, -2), explode(',', $r['BYDAY'])) : [];
+            $dmap = ['MO' => 1, 'TU' => 2, 'WE' => 3, 'TH' => 4, 'FR' => 5, 'SA' => 6, 'SU' => 7];
+            $st = clone $e['DTSTART'][0]; $n = 0;
+            for ($i = 0; $i < 3000; $i++) {
+                if ($freq === 'WEEKLY' && $byday) {
+                    // walk the week of $st, Mon..Sun
+                    $wk = (clone $st)->modify('-' . ((int)$st->format('N') - 1) . ' days');
+                    foreach ($byday as $bd) {
+                        if (!isset($dmap[$bd])) continue;
+                        $c = (clone $wk)->modify('+' . ($dmap[$bd] - 1) . ' days')->setTime((int)$st->format('H'), (int)$st->format('i'), (int)$st->format('s'));
+                        $ts = $c->getTimestamp();
+                        if ($ts < $start) continue;
+                        if (($until && $ts > $until) || ($count !== null && $n >= $count)) break 2;
+                        $n++; if ($ts + $len > $dayA && $ts < $dayB) $occ[] = $ts;
+                    }
+                    if ($wk->getTimestamp() > $dayB) break;
+                    $st->modify('+' . (7 * $int) . ' days');
+                } else {
+                    $ts = $st->getTimestamp();
+                    if (($until && $ts > $until) || ($count !== null && $n >= $count) || $ts > $dayB) break;
+                    $n++; if ($ts + $len > $dayA) $occ[] = $ts;
+                    if ($freq === 'DAILY') $st->modify("+$int days");
+                    elseif ($freq === 'WEEKLY') $st->modify('+' . (7 * $int) . ' days');
+                    elseif ($freq === 'MONTHLY') $st->modify("+$int months");
+                    elseif ($freq === 'YEARLY') $st->modify("+$int years");
+                    else break;
+                }
+            }
+        }
+        foreach ($occ as $ts) {
+            if (in_array($ts, $e['exdate'], true)) continue;
+            if ($ts + $len <= $dayA || $ts >= $dayB) continue;
+            $events[$uid . '|' . $ts] = $base + ['start' => $ts, 'end' => $ts + $len];
+        }
+    }
+    foreach ($over as $k => $ev) { if (isset($events[$k])) unset($events[$k]); if ($ev['end'] > $dayA && $ev['start'] < $dayB) $events[$k] = $ev; }
+    $out = [];
+    foreach ($events as $k => $ev) {
+        $declined = false; $guests = [];
+        foreach ($ev['attendees'] as $a) {
+            if ($myEmail && $a['email'] === $myEmail) { if ($a['partstat'] === 'DECLINED') $declined = true; continue; }
+            if ($a['email'] && strpos($a['email'], '@') !== false) $guests[] = $a['email'];
+        }
+        if ($ev['organizer'] && $ev['organizer'] !== $myEmail && strpos($ev['organizer'], '@') !== false) $guests[] = $ev['organizer'];
+        $s = max($ev['start'], $dayA); $f = min($ev['end'], $dayB);
+        $out[] = ['key' => sha1($k), 'uid' => $ev['uid'], 'title' => mb_substr($ev['title'], 0, 200), 'start' => $s, 'end' => $f,
+                  'guests' => array_values(array_unique($guests)), 'declined' => $declined];
+    }
+    usort($out, fn($a, $b) => $a['start'] <=> $b['start']);
+    return $out;
+}
+function calendarSuggestions($db, $me, $date) {
+    if (empty($me['calendar_url'])) return ['connected' => false, 'events' => []];
+    $ics = calendarFetch($me['calendar_url']);
+    if ($ics === null) return ['connected' => true, 'error' => "Couldn't read your calendar. Check the address (it must be the private / secret address).", 'events' => []];
+    $tz = userTz($me);
+    $evs = calendarDay($ics, $date, $tz, strtolower((string)$me['email']));
+    $done = $db->prepare("SELECT event_key, status FROM calendar_done WHERE user_id = ?"); $done->execute([(int)$me['id']]);
+    $doneMap = []; foreach ($done->fetchAll() as $d) $doneMap[$d['event_key']] = $d['status'];
+    $clients = $db->query("SELECT id, name, email_domains FROM clients WHERE active = 1")->fetchAll();
+    $byDomain = [];
+    foreach ($clients as $c) foreach (array_filter(array_map('trim', explode(',', (string)$c['email_domains']))) as $d) $byDomain[$d] = $c;
+    $out = [];
+    foreach ($evs as $ev) {
+        if ($ev['declined']) continue;
+        $match = null; $why = '';
+        foreach ($ev['guests'] as $g) { $d = substr($g, strrpos($g, '@') + 1); if (isset($byDomain[$d])) { $match = $byDomain[$d]; $why = 'guest from ' . $d; break; } }
+        if (!$match && ($gc = guessClient($clients, $ev['title']))) { $match = $gc; $why = 'name in the title'; }
+        $out[] = $ev + ['status' => $doneMap[$ev['key']] ?? 'open', 'minutes' => (int)round(($ev['end'] - $ev['start']) / 60),
+                        'start_label' => (new DateTime('@' . $ev['start']))->setTimezone($tz)->format('g:i A'),
+                        'end_label' => (new DateTime('@' . $ev['end']))->setTimezone($tz)->format('g:i A'),
+                        'client_id' => $match ? (int)$match['id'] : null, 'client_name' => $match ? $match['name'] : null, 'match' => $why,
+                        'guest_count' => count($ev['guests'])];
+    }
+    return ['connected' => true, 'events' => $out];
+}
+if (in_array($action, ['calendar_status','set_calendar','calendar_suggestions','calendar_accept','calendar_dismiss'], true)) {
+    $db = getDB(); $me = activityMe($db); $in = activityIn(); $uid = (int)$me['id'];
+    $host = $me['calendar_url'] ? parse_url($me['calendar_url'], PHP_URL_HOST) : null;
+    if ($action === 'calendar_status') { echo json_encode(['success' => true, 'connected' => (bool)$me['calendar_url'], 'host' => $host]); exit; }
+    if ($action === 'set_calendar') {
+        if ($method !== 'POST') { http_response_code(405); echo json_encode(['success' => false]); exit; }
+        $url = trim((string)($in['url'] ?? ''));
+        if (stripos($url, 'webcal://') === 0) $url = 'https://' . substr($url, 9);
+        if ($url !== '' && !calendarHostOk($url)) { echo json_encode(['success' => false, 'error' => 'Use the private address from Google Calendar (calendar.google.com) or Outlook (outlook.office365.com / outlook.live.com).']); exit; }
+        if ($url !== '' && calendarFetch($url) === null) { echo json_encode(['success' => false, 'error' => "That address didn't return a calendar. Copy the private (secret) iCal address again."]); exit; }
+        $db->prepare("UPDATE users SET calendar_url = ? WHERE id = ?")->execute([$url ?: null, $uid]);
+        echo json_encode(['success' => true, 'connected' => $url !== '', 'host' => $url ? parse_url($url, PHP_URL_HOST) : null]); exit;
+    }
+    $date = cleanDate($in['date'] ?? '') ?: (new DateTime('now', userTz($me)))->format('Y-m-d');
+    if ($action === 'calendar_suggestions') { echo json_encode(['success' => true, 'date' => $date, 'host' => $host] + calendarSuggestions($db, $me, $date)); exit; }
+    $key = preg_replace('/[^a-f0-9]/', '', (string)($in['key'] ?? ''));
+    if (strlen($key) !== 40) { echo json_encode(['success' => false, 'error' => 'Bad event']); exit; }
+    if ($action === 'calendar_dismiss') {
+        $db->prepare("REPLACE INTO calendar_done (user_id, event_key, status) VALUES (?,?,'dismissed')")->execute([$uid, $key]);
+        echo json_encode(['success' => true]); exit;
+    }
+    // calendar_accept: find the event again on the server (times aren't taken from the page)
+    $sug = calendarSuggestions($db, $me, $date); $ev = null;
+    foreach ($sug['events'] as $e) if ($e['key'] === $key) $ev = $e;
+    if (!$ev) { echo json_encode(['success' => false, 'error' => "That event isn't on your calendar for this day anymore."]); exit; }
+    if ($ev['status'] === 'added') { echo json_encode(['success' => false, 'error' => 'Already added.']); exit; }
+    $target = timerTarget($db, $uid, $in['client_id'] ?? 0, $in['task_id'] ?? 0);
+    if (isset($target['error'])) { echo json_encode(['success' => false, 'error' => $target['error']]); exit; }
+    $note = mb_substr(trim((string)($in['note'] ?? '')), 0, 255) ?: $ev['title'];
+    $r = timerRecord($db, $me, $target, $note, $ev['start'], $ev['end'], ['loc' => 'cal:', 'source' => 'calendar', 'device' => 'Calendar', 'key' => $key]);
+    if (!$r['ok']) { echo json_encode(['success' => false] + $r); exit; }
+    $db->prepare("REPLACE INTO calendar_done (user_id, event_key, status) VALUES (?,?,'added')")->execute([$uid, $key]);
+    echo json_encode(['success' => true, 'hours' => $r['hours']]); exit;
+}
+
+// ── Day timeline: every block of time for one person and day, with overlaps flagged ──
+if ($action === 'day_timeline') {
+    $db = getDB();
+    $who = (int)preg_replace('/^e/', '', (string)($_GET['uid'] ?? '')) ?: (int)$AUTH['id'];
+    if ($who !== (int)$AUTH['id'] && !canReview($AUTH, $who)) { http_response_code(403); echo json_encode(['success' => false, 'error' => "You can't see this person's day."]); exit; }
+    $uq = $db->prepare("SELECT * FROM users WHERE id = ?"); $uq->execute([$who]); $u = $uq->fetch();
+    if (!$u) { echo json_encode(['success' => false, 'error' => 'Not found']); exit; }
+    $tz = userTz($u);
+    $date = cleanDate($_GET['date'] ?? '') ?: (new DateTime('now', $tz))->format('Y-m-d');
+    $q = $db->prepare("SELECT te.id, te.start_at, te.end_at, te.seconds, te.source, te.device, te.label, te.client_id, te.task_id, c.name AS client_name, t.title AS task_title
+                       FROM time_entries te LEFT JOIN clients c ON c.id = te.client_id LEFT JOIN tasks t ON t.id = te.task_id
+                       WHERE te.user_id = ? AND te.local_date = ? ORDER BY te.start_at");
+    $q->execute([$who, $date]);
+    $rows = $q->fetchAll(); $out = []; $total = 0;
+    foreach ($rows as $r) {
+        $total += (int)$r['seconds'];
+        $out[] = ['id' => (int)$r['id'], 'start' => (int)$r['start_at'], 'end' => (int)$r['end_at'], 'seconds' => (int)$r['seconds'],
+                  'start_label' => (new DateTime('@' . $r['start_at']))->setTimezone($tz)->format('g:i A'),
+                  'end_label' => (new DateTime('@' . $r['end_at']))->setTimezone($tz)->format('g:i A'),
+                  'source' => $r['source'], 'device' => $r['device'], 'label' => $r['label'], 'client_name' => $r['client_name'], 'task_title' => $r['task_title'], 'overlaps' => []];
+    }
+    $overlaps = [];
+    for ($i = 0; $i < count($out); $i++) for ($j = $i + 1; $j < count($out); $j++) {
+        if ($out[$j]['start'] >= $out[$i]['end']) continue;
+        $ov = min($out[$i]['end'], $out[$j]['end']) - max($out[$i]['start'], $out[$j]['start']);
+        if ($ov >= 60) { $out[$i]['overlaps'][] = $out[$j]['id']; $out[$j]['overlaps'][] = $out[$i]['id']; $overlaps[] = ['a' => $out[$i]['id'], 'b' => $out[$j]['id'], 'minutes' => (int)round($ov / 60)]; }
+    }
+    // Hours on the timesheet for that day, to compare
+    $per = periodForDate($date); $tsHours = 0;
+    if ($per) { $s = $db->prepare("SELECT COALESCE(SUM(te.hours),0) FROM timesheet_entries te JOIN timesheets ts ON ts.id = te.timesheet_id WHERE ts.user_id = ? AND ts.period = ? AND te.day_index = ?");
+                $s->execute([$who, $per['period'], $per['day']]); $tsHours = round((float)$s->fetchColumn(), 2); }
+    echo json_encode(['success' => true, 'date' => $date, 'name' => $u['name'], 'entries' => $out, 'overlaps' => $overlaps,
+                      'tracked_hours' => round($total / 3600, 2), 'timesheet_hours' => $tsHours, 'timezone' => $tz->getName()]); exit;
+}
+
 const TIMER_LONG = 12 * 3600;   // longer than this asks before adding (forgotten timers)
 
 if (in_array($action, ['timer_status','timer_options','timer_start','timer_stop','timer_discard','timer_idle','timer_update'], true)) {
@@ -1576,7 +1973,7 @@ if (in_array($action, ['timer_status','timer_options','timer_start','timer_stop'
                     echo json_encode(['success' => false, 'needs_confirm' => true, 'hours' => round(($now - (int)$run['started_at']) / 3600, 2),
                         'error' => 'Your running timer has been going for over 12 hours. Stop it first and check the time.']); exit;
                 }
-                $r = timerRecord($db, $me, $old, $run['note'], (int)$run['started_at'], $now);
+                $r = timerRecord($db, $me, $old, $run['note'], (int)$run['started_at'], $now, ['device' => timerDevice($run)]);
                 if (!$r['ok']) { echo json_encode(['success' => false] + $r); exit; }
                 $recorded = $r['hours'];
             }
@@ -1602,7 +1999,7 @@ if (in_array($action, ['timer_status','timer_options','timer_start','timer_stop'
                 'error' => 'This timer ran for over 12 hours. Was it left on by mistake?']); exit;
         }
         if (isset($target['error'])) { echo json_encode(['success' => false, 'error' => $target['error'] . ' Discard the timer or pick another client.']); exit; }
-        $r = timerRecord($db, $me, $target, $run['note'], $start, $end);
+        $r = timerRecord($db, $me, $target, $run['note'], $start, $end, ['device' => timerDevice($run)]);
         if (!$r['ok']) { echo json_encode(['success' => false] + $r + timerState($db, $me)); exit; }
         $db->prepare("DELETE FROM timers WHERE user_id = ?")->execute([$uid]);
         echo json_encode(['success' => true, 'recorded_hours' => $r['hours']] + timerState($db, $me)); exit;
@@ -1620,11 +2017,11 @@ if (in_array($action, ['timer_status','timer_options','timer_start','timer_stop'
             $moveTo = timerTarget($db, $uid, $in['move_client_id'] ?? 0, $in['move_task_id'] ?? 0);
             if (isset($moveTo['error'])) { echo json_encode(['success' => false, 'error' => $moveTo['error']]); exit; }
         }
-        $r = timerRecord($db, $me, $target, $run['note'], $start, $from);   // the time before going away
+        $r = timerRecord($db, $me, $target, $run['note'], $start, $from, ['device' => timerDevice($run)]);   // the time before going away
         if (!$r['ok']) { echo json_encode(['success' => false] + $r); exit; }
         $added = $r['hours'];
         if ($moveTo) {
-            $r2 = timerRecord($db, $me, $moveTo, mb_substr(trim((string)($in['move_note'] ?? '')), 0, 255), $from, $now);
+            $r2 = timerRecord($db, $me, $moveTo, mb_substr(trim((string)($in['move_note'] ?? '')), 0, 255), $from, $now, ['device' => timerDevice($run)]);
             if (!$r2['ok']) { echo json_encode(['success' => false] + $r2); exit; }
             $added += $r2['hours'];
         }

@@ -3,7 +3,7 @@
 // Safe to run repeatedly: it only ADDS missing tables/columns. It never drops,
 // renames or changes existing data. Runs once per SCHEMA_VERSION, then skips.
 
-define('SCHEMA_VERSION', '2026-12-30.3');
+define('SCHEMA_VERSION', '2026-12-30.4');
 
 function ensureSchema($db) {
     static $done = false;
@@ -291,6 +291,61 @@ function ensureSchema($db) {
     // Start dates for planning (workload view)
     $add('projects', 'start_date', "DATE NULL");
     $add('tasks',    'start_date', "DATE NULL");
+    // Time entries: every timer, tracker, tray and calendar block with its start and end (unix seconds)
+    $exec("CREATE TABLE IF NOT EXISTS time_entries (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        user_id INT NOT NULL,
+        start_at INT NOT NULL,
+        end_at INT NOT NULL,
+        seconds INT NOT NULL DEFAULT 0,
+        source VARCHAR(16) NOT NULL,
+        device VARCHAR(80) NOT NULL DEFAULT '',
+        ext_key VARCHAR(190) NOT NULL DEFAULT '',
+        client_id INT NULL,
+        task_id INT NULL,
+        label VARCHAR(255) NULL,
+        local_date DATE NOT NULL,
+        created_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE KEY one_block (user_id, source, device, ext_key, start_at),
+        INDEX (user_id, local_date)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+    // Website rules: a site (and optionally part of its address) that counts as a client's work
+    $exec("CREATE TABLE IF NOT EXISTS domain_rules (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        name VARCHAR(120) NULL,
+        match_host VARCHAR(190) NOT NULL,
+        match_text VARCHAR(190) NULL,
+        client_id INT NOT NULL,
+        active TINYINT(1) NOT NULL DEFAULT 1,
+        created_by INT NULL,
+        created_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+    // Unassigned tray: time on sites no rule matched (site, page title, minutes), per person and day
+    $exec("CREATE TABLE IF NOT EXISTS tray_items (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        user_id INT NOT NULL,
+        item_key CHAR(40) NOT NULL,
+        local_date DATE NOT NULL,
+        domain VARCHAR(190) NOT NULL,
+        title VARCHAR(255) NULL,
+        device VARCHAR(80) NOT NULL DEFAULT '',
+        seconds INT NOT NULL DEFAULT 0,
+        handled_seconds INT NOT NULL DEFAULT 0,
+        segs TEXT NULL,
+        updated_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        UNIQUE KEY one_item (user_id, item_key),
+        INDEX (user_id, local_date)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+    // Calendar: each person's private calendar feed address, and events they've added or dismissed
+    $add('users', 'calendar_url', "VARCHAR(600) NULL");
+    $add('clients', 'email_domains', "VARCHAR(500) NULL");
+    $exec("CREATE TABLE IF NOT EXISTS calendar_done (
+        user_id INT NOT NULL,
+        event_key CHAR(40) NOT NULL,
+        status VARCHAR(10) NOT NULL,
+        created_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (user_id, event_key)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
     try {
         if ($hasCol('users', 'password')) {
             $up = $db->prepare("UPDATE users SET password_hash = ?, password = NULL WHERE id = ?");

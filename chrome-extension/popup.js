@@ -14,7 +14,8 @@ const REASONS = {
   chrome_not_focused: 'Paused — Chrome is in the background',
   not_in_subaccount: 'Not in a client sub-account',
   agency_account: "Paused — Genhead's own account isn't client time",
-  timer_running: 'Automatic tracking is paused while your timer runs'
+  timer_running: 'Automatic tracking is paused while your timer runs',
+  tray: 'Not matched to a client — going to your Unassigned tray'
 };
 const esc2 = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 $('ver').textContent = 'Version ' + chrome.runtime.getManifest().version;
@@ -52,8 +53,10 @@ async function render() {
   const timerOn = run.reason === 'timer_running';
   ['client', 'timer', 'timerSub'].forEach(id => { $(id).style.display = timerOn ? 'none' : ''; });
 
-  // What's on screen: the sub-account being tracked, or the last one
-  const loc = (run.active || ['idle', 'locked', 'chrome_not_focused'].includes(run.reason)) ? (run.loc || null) : null;
+  // What's on screen: the sub-account (or website rule) being tracked, or the last one
+  const isTray = run.active && run.kind === 'tray';
+  const loc = !isTray && (run.active || ['idle', 'locked', 'chrome_not_focused'].includes(run.reason)) ? (run.loc || null) : null;
+  const isRule = !!(loc && String(loc).startsWith('rule:'));
   ctx = null;
   if (loc) {
     ctx = await api('ext_context', { query: `&location_id=${encodeURIComponent(loc)}&date=${status.today}` });
@@ -62,24 +65,30 @@ async function render() {
   }
   const linked = ctx && ctx.client;
   await renderTimer(linked ? String(ctx.client.id) : '');
-  $('client').textContent = loc ? (linked ? ctx.client.name : (run.label || 'Unlinked sub-account')) : '—';
+  $('client').textContent = isTray ? run.domain : loc ? (linked ? ctx.client.name : (run.label || 'Unlinked sub-account')) : '—';
 
   // live timer
   clearInterval(ticker);
-  const base = loc ? localSecondsFor(loc) : 0;
+  const trayToday = Object.values(status.trayTotals || {}).filter(t => t.date === status.today);
+  const base = isTray ? trayToday.filter(t => t.domain === run.domain).reduce((a, t) => a + t.seconds, 0) : loc ? localSecondsFor(loc) : 0;
   const started = run.active && run.since ? run.since : null;
   const tick = () => { $('timer').textContent = fmtClock(base + (started ? (Date.now() - started) / 1000 : 0)); };
   tick(); if (started) ticker = setInterval(tick, 1000);
-  $('timerSub').textContent = loc ? (run.sessionStart ? `today in this account · this session since ${new Date(run.sessionStart).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}` : 'today in this account') : 'open a client sub-account to start';
+  $('timerSub').textContent = isTray ? 'today on this site · assign it on your timesheet' : isRule ? `today · website rule: ${run.rule || ''}` : loc ? (run.sessionStart ? `today in this account · this session since ${new Date(run.sessionStart).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}` : 'today in this account') : 'open a client sub-account to start';
 
   // notices
   let n = '';
   if (run.active && run.newSessionAt && loc)
     n += `<div class="warn">Welcome back. You were away for over an hour, so this is a <b>new session</b> on its own timesheet line. Pick what you're working on below. <a id="ackSess" style="color:#fde68a;cursor:pointer;text-decoration:underline">Got it</a></div>`;
   if (status.lastError) n += `<div class="warn err">${esc(status.lastError)}</div>`;
+  const traySecs = trayToday.reduce((a, t) => a + t.seconds, 0);
+  if (traySecs >= 60) {
+    const sites = new Set(trayToday.map(t => t.domain)).size;
+    n += `<div class="warn" style="background:rgba(148,163,184,.15);border-color:rgba(148,163,184,.4)">Unassigned today: <b>${fmtH(traySecs / 3600)}</b> on ${sites} site${sites === 1 ? '' : 's'}. Assign it to a client from <b>Today's activity</b> on your timesheet.</div>`;
+  }
   if (ctx && ['submitted', 'under_review', 'approved'].includes(ctx.sheet_status))
     n += `<div class="warn err">Your ${esc(ctx.period)} timesheet is already ${ctx.sheet_status === 'approved' ? 'approved' : 'submitted'}, so new time can't be added. Ask your reviewer to return it.</div>`;
-  if (loc && ctx && !linked) {
+  if (loc && ctx && !linked && !isRule) {
     if (ctx.can_link && ctx.linkable && ctx.linkable.length) {
       n += `<div class="warn">This sub-account isn't linked to a client yet. Your time is saved and will move to the client once it's linked.
         <div class="row" style="margin-top:6px"><select id="linkSel"><option value="">Link to client…</option>${ctx.linkable.map(c => `<option value="${c.id}">${esc(c.name)}</option>`).join('')}</select></div>

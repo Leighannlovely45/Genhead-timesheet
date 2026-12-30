@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Genhead Time Tracker",
-  "version": "2.2.0",
-  "description": "Timer for any tab, plus automatic tracking in GenSuite client sub-accounts, added to your Genhead timesheet.",
+  "version": "2.3.0",
+  "description": "Timer for any tab, automatic tracking in GenSuite sub-accounts and mapped client websites, and an Unassigned tray, added to your Genhead timesheet.",
   "permissions": ["tabs", "idle", "storage", "alarms"],
   "host_permissions": [
     "https://timesheet.genhead.com/*",
