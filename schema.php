@@ -3,7 +3,7 @@
 // Safe to run repeatedly: it only ADDS missing tables/columns. It never drops,
 // renames or changes existing data. Runs once per SCHEMA_VERSION, then skips.
 
-define('SCHEMA_VERSION', '2026-12-30.5');
+define('SCHEMA_VERSION', '2026-12-30.6');
 
 function ensureSchema($db) {
     static $done = false;
@@ -339,6 +339,35 @@ function ensureSchema($db) {
     // Calendar: each person's private calendar feed address, and events they've added or dismissed
     $add('users', 'calendar_url', "VARCHAR(600) NULL");
     $add('clients', 'email_domains', "VARCHAR(500) NULL");
+    // Projects started by employees wait for a manager to confirm billing type + estimate
+    $add('projects', 'needs_review', "TINYINT(1) NOT NULL DEFAULT 0");
+    // Repeating tasks: when one is done, the next is made (recur_next points at it)
+    $add('tasks', 'recur',      "VARCHAR(10) NULL");
+    $add('tasks', 'recur_next', "INT NULL");
+    // Task emails: instant (assigned / mentioned) and the morning digest, each can be turned off
+    $add('users', 'email_tasks',  "TINYINT(1) NOT NULL DEFAULT 1");
+    $add('users', 'email_digest', "TINYINT(1) NOT NULL DEFAULT 1");
+    $add('users', 'last_digest',  "DATE NULL");
+    $exec("CREATE TABLE IF NOT EXISTS project_templates (
+        id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(160) NOT NULL, description TEXT NULL, billing_type VARCHAR(20) NULL,
+        span_days INT NULL, estimated_hours DECIMAL(8,2) NULL, created_by INT NULL, created_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+    $exec("CREATE TABLE IF NOT EXISTS template_tasks (
+        id INT AUTO_INCREMENT PRIMARY KEY, template_id INT NOT NULL, title VARCHAR(255) NOT NULL, description TEXT NULL,
+        priority VARCHAR(10) NULL, billing_type VARCHAR(20) NULL, estimated_hours DECIMAL(8,2) NULL, recur VARCHAR(10) NULL,
+        assign_mode VARCHAR(10) NULL, assign_user INT NULL, start_offset INT NULL, due_offset INT NULL, sort INT NOT NULL DEFAULT 0,
+        INDEX (template_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+    $exec("CREATE TABLE IF NOT EXISTS saved_filters (
+        id INT AUTO_INCREMENT PRIMARY KEY, user_id INT NOT NULL, name VARCHAR(80) NOT NULL, filters TEXT NOT NULL,
+        created_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP, INDEX (user_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+    // Trash: a copy of a deleted project or task (with its comments etc.) so it can be restored for 30 days
+    $exec("CREATE TABLE IF NOT EXISTS trash (
+        id INT AUTO_INCREMENT PRIMARY KEY, kind VARCHAR(10) NOT NULL, item_id INT NOT NULL, label VARCHAR(255) NULL,
+        data MEDIUMTEXT NOT NULL, deleted_by INT NULL, deleted_by_name VARCHAR(255) NULL, deleted_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP,
+        INDEX (deleted_at)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
     // Time off: requested by the person, approved by their manager, HR or Admin
     $exec("CREATE TABLE IF NOT EXISTS time_off (
         id INT AUTO_INCREMENT PRIMARY KEY,

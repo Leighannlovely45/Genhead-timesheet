@@ -187,7 +187,7 @@ $ROLE_RULES = [
     'send_setup_link'=>['admin','hr'], 'test_email'=>['admin','hr'], 'merge_users'=>['admin'], 'add_client_hours'=>['admin','hr'], 'delete_ticket'=>['admin','hr','manager'], 'approve_hours'=>['admin','hr'], 'client_purchases'=>['admin','hr'], 'delete_client_purchase'=>['admin'], 'update_project'=>['admin','hr','manager'], 'admin_edit_timesheet'=>['admin','hr'], 'schema_report'=>['admin'],
 ];
 // Projects: only Admin, HR and Managers create, archive, delete or change them (matches the page)
-$ROLE_RULES += ['add_project'=>['admin','hr','manager'], 'archive_project'=>['admin','hr','manager'],
+$ROLE_RULES += [ 'archive_project'=>['admin','hr','manager'],
                 'delete_project'=>['admin','hr','manager'], 'set_project_members'=>['admin','hr','manager'],
                 'set_project_est_hours'=>['admin','hr','manager']];
 // Removed: one-time setup helpers that let anyone create admins or change PINs,
@@ -239,7 +239,30 @@ if ($action === 'run_reminders') {
         }
         $sent[] = $u['name'];
     }
-    echo json_encode(['success'=>true, 'dry_run'=>$dry, 'reminded'=>count($sent), 'skipped'=>$skipped]);
+    // Morning task digest: at each person's start of day (9 AM if not set), on their work days, once a day
+    $digests = 0;
+    foreach ($db->query("SELECT * FROM users WHERE status = 'active' AND COALESCE(email_digest,1) = 1 AND email IS NOT NULL AND email <> ''")->fetchAll() as $u) {
+        $now = new DateTime('now', userTz($u)); $today = $now->format('Y-m-d');
+        $days = ($u['work_days'] ?? null) === null ? '12345' : (string)$u['work_days'];
+        if (strpos($days, $now->format('N')) === false || (string)($u['last_digest'] ?? '') === $today) continue;
+        $st = DateTime::createFromFormat('Y-m-d H:i', $today . ' ' . ($u['day_start'] ?: '09:00'), userTz($u));
+        if (!$st || $now < $st || $now->getTimestamp() > $st->getTimestamp() + 2 * 3600) continue;
+        $q = $db->prepare("SELECT t.title, t.due_date, t.stage, p.name AS project FROM tasks t JOIN projects p ON p.id = t.project_id
+                           WHERE t.assigned_to = ? AND t.stage <> 'done' AND p.status NOT IN ('archived','completed') AND t.due_date IS NOT NULL AND t.due_date <= ? ORDER BY t.due_date");
+        $q->execute([(int)$u['id'], date('Y-m-d', strtotime($today . ' +2 days'))]);
+        $rows = $q->fetchAll();
+        if (!$rows) continue;
+        $over = []; $tod = []; $soon = [];
+        foreach ($rows as $r) { $d = substr($r['due_date'], 0, 10); $line = $r['title'] . ' (' . $r['project'] . ')';
+            if ($d < $today) $over[] = $line . ' · was due ' . date('M j', strtotime($d)); elseif ($d === $today) $tod[] = $line; else $soon[] = $line . ' · ' . date('D', strtotime($d)); }
+        if (!$dry) {
+            taskMail($u['email'], 'Your tasks for ' . $now->format('l, M j') . ($over ? ' · ' . count($over) . ' overdue' : ''),
+                     ['Overdue' => implode("\n", $over), 'Due today' => implode("\n", $tod), 'Next 2 days' => implode("\n", $soon)]);
+            $db->prepare("UPDATE users SET last_digest = ? WHERE id = ?")->execute([$today, (int)$u['id']]);
+        }
+        $digests++;
+    }
+    echo json_encode(['success'=>true, 'dry_run'=>$dry, 'reminded'=>count($sent), 'skipped'=>$skipped, 'digests'=>$digests]);
     exit;
 }
 
@@ -2056,6 +2079,250 @@ if (in_array($action, ['my_time_off','request_time_off','cancel_time_off','time_
     }
 }
 
+// ═══ PROJECTS & TASKS: templates, saved filters, email settings, trash, task emails ═════════
+function isMgr($u) { return $u && in_array($u['role'] ?? '', ['admin','hr','manager'], true); }
+// Email about a task (assigned, mentioned, digest), through the same mail path as Ticketing
+function taskMail($to, $subject, $lines, $taskId = null) {
+    if (!filter_var($to, FILTER_VALIDATE_EMAIL)) return false;
+    $h = function ($v) { return htmlspecialchars((string)$v, ENT_QUOTES, 'UTF-8'); };
+    $link = appBaseUrl() . 'index.html' . ($taskId ? '#task-' . (int)$taskId : '');
+    $rows = ''; $plain = '';
+    foreach ($lines as $k => $v) {
+        if ($v === null || $v === '') continue;
+        $rows .= '<tr><td style="padding:4px 12px 4px 0;color:#64748B;font-size:13px;vertical-align:top;white-space:nowrap">' . $h($k) . '</td><td style="padding:4px 0;font-size:14px;color:#0F172A">' . nl2br($h($v)) . '</td></tr>';
+        $plain .= "$k: $v\n";
+    }
+    $plain .= "\nOpen the timesheet: $link\n";
+    $html = '<!doctype html><html><body style="margin:0;background:#F4F6FA;font-family:Segoe UI,Arial,sans-serif"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="padding:20px 12px"><tr><td align="center">'
+      . '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:600px;background:#fff;border:1px solid #E5E9F0;border-radius:12px">'
+      . '<tr><td style="background:#0B1739;padding:14px 20px;color:#fff;font-weight:700;font-size:16px;border-radius:12px 12px 0 0">gen<span style="color:#03AD8F">head</span> <span style="font-weight:400;opacity:.7">Projects</span></td></tr>'
+      . '<tr><td style="padding:20px"><table role="presentation" cellpadding="0" cellspacing="0">' . $rows . '</table>'
+      . '<p style="margin:18px 0 0"><a href="' . $h($link) . '" style="display:inline-block;background:#03AD8F;color:#fff;text-decoration:none;font-weight:600;padding:10px 16px;border-radius:8px">Open in the timesheet</a></p>'
+      . '<p style="margin:16px 0 0;font-size:12px;color:#94A3B8">You can turn these emails off from the bell menu in the timesheet.</p></td></tr></table></td></tr></table></body></html>';
+    $boundary = 'gh' . bin2hex(random_bytes(8));
+    $headers = "From: Genhead Projects <noreply@genhead.com>\r\nReply-To: support@genhead.com\r\nMIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=\"$boundary\"";
+    $msg = "--$boundary\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n$plain\r\n--$boundary\r\nContent-Type: text/html; charset=UTF-8\r\n\r\n$html\r\n--$boundary--";
+    try { return deliverMail($to, '', $subject, $html, $plain, 'team_task', 'support@genhead.com', ['id' => 0], '=?UTF-8?B?' . base64_encode($subject) . '?=', $msg, $headers); }
+    catch (Throwable $e) { error_log('taskMail: ' . $e->getMessage()); return false; }
+}
+// Instant task email to people who allow it
+function taskEmailPeople($db, $ids, $kind, $taskId, $actorName, $text) {
+    if (!$ids) return;
+    $t = $db->prepare("SELECT t.id, t.title, t.due_date, p.name AS project, COALESCE(p.client_name, (SELECT c.name FROM clients c WHERE c.id = p.client_id)) AS client
+                       FROM tasks t LEFT JOIN projects p ON p.id = t.project_id WHERE t.id = ?");
+    $t->execute([(int)$taskId]); $task = $t->fetch(); if (!$task) return;
+    $in = implode(',', array_map('intval', $ids));
+    foreach ($db->query("SELECT id, email FROM users WHERE status = 'active' AND COALESCE(email_tasks,1) = 1 AND id IN ($in)")->fetchAll() as $u) {
+        $subj = $kind === 'mention' ? "$actorName mentioned you on: {$task['title']}" : "$actorName assigned you: {$task['title']}";
+        taskMail($u['email'], $subj, ['Task' => $task['title'], 'Project' => trim(($task['project'] ?? '') . ($task['client'] ? ' · ' . $task['client'] : '')),
+                 'Due' => $task['due_date'] ? date('D, M j', strtotime($task['due_date'])) : '', $kind === 'mention' ? 'Comment' : 'From' => $kind === 'mention' ? $text : $actorName], (int)$taskId);
+    }
+}
+// @Full Name or @First name in a comment -> who was mentioned
+function mentionedIds($db, $comment, $exclude) {
+    if (strpos($comment, '@') === false) return [];
+    $low = mb_strtolower($comment); $ids = [];
+    $users = $db->query("SELECT id, name FROM users WHERE status = 'active'")->fetchAll();
+    $firsts = []; foreach ($users as $u) { $f = mb_strtolower(strtok(trim($u['name']), ' ')); $firsts[$f] = ($firsts[$f] ?? 0) + 1; }
+    foreach ($users as $u) {
+        $full = mb_strtolower(trim($u['name'])); $first = mb_strtolower(strtok(trim($u['name']), ' '));
+        if ($full !== '' && mb_strpos($low, '@' . $full) !== false) $ids[] = (int)$u['id'];
+        elseif ($first !== '' && ($firsts[$first] ?? 0) === 1 && preg_match('/@' . preg_quote($first, '/') . '\b/u', $low)) $ids[] = (int)$u['id'];
+    }
+    return array_values(array_diff(array_unique($ids), [(int)$exclude]));
+}
+function mentionNotify($db, $taskId, $actorId, $actorName, $comment) {
+    $ids = mentionedIds($db, $comment, $actorId);
+    if (!$ids) return 0;
+    notifyTask($db, $taskId, $actorId, $actorName, 'mention', $comment, $ids);
+    return count($ids);
+}
+// The next date for a repeating task
+function recurShift($date, $recur) {
+    if (!$date) return null;
+    $map = ['weekly' => '+1 week', 'biweekly' => '+2 weeks', 'monthly' => '+1 month', 'quarterly' => '+3 months'];
+    return isset($map[$recur]) ? date('Y-m-d', strtotime(substr($date, 0, 10) . ' ' . $map[$recur])) : null;
+}
+// A repeating task was just finished: make the next one (once)
+function recurSpawn($db, $taskId, $actorId, $actorName) {
+    $q = $db->prepare("SELECT * FROM tasks WHERE id = ?"); $q->execute([(int)$taskId]); $t = $q->fetch();
+    if (!$t || !$t['recur'] || $t['stage'] !== 'done' || $t['recur_next']) return 0;
+    $sd = recurShift($t['start_date'], $t['recur']); $dd = recurShift($t['due_date'], $t['recur']);
+    if (!$sd && !$dd) $dd = recurShift(date('Y-m-d'), $t['recur']);
+    $db->prepare("INSERT INTO tasks (project_id,title,description,assigned_to,assigned_name,priority,stage,start_date,due_date,billing_type,estimated_hours,recur,created_by)
+                  VALUES (?,?,?,?,?,?,'todo',?,?,?,?,?,?)")
+       ->execute([$t['project_id'], $t['title'], $t['description'], $t['assigned_to'], $t['assigned_name'], $t['priority'], $sd, $dd, $t['billing_type'], $t['estimated_hours'], $t['recur'], $actorId ?: $t['created_by']]);
+    $nid = (int)$db->lastInsertId();
+    $db->prepare("UPDATE tasks SET recur_next = ? WHERE id = ?")->execute([$nid, (int)$taskId]);
+    $db->prepare("INSERT INTO task_comments (task_id,user_id,user_name,comment,is_activity) VALUES (?,?,?,?,1)")
+       ->execute([$nid, $actorId ?: null, $actorName ?: 'Timesheet', 'Repeats ' . $t['recur'] . ': made when the last one was finished' . ($dd ? ' · due ' . date('M j', strtotime($dd)) : '')]);
+    return $nid;
+}
+// Copy a project or task (and what hangs off it) into the trash before it's deleted
+function trashSnapshot($db, $kind, $id, $actor) {
+    $one = function ($sql, $args) use ($db) { $q = $db->prepare($sql); $q->execute($args); return $q->fetchAll(); };
+    if ($kind === 'task') {
+        $rows = $one("SELECT * FROM tasks WHERE id = ?", [$id]); if (!$rows) return false;
+        $data = ['tasks' => $rows, 'task_comments' => $one("SELECT * FROM task_comments WHERE task_id = ?", [$id])];
+        try { $data['task_followers'] = $one("SELECT * FROM task_followers WHERE task_id = ?", [$id]); } catch (Exception $e) {}
+        $label = $rows[0]['title'];
+    } else {
+        $p = $one("SELECT * FROM projects WHERE id = ?", [$id]); if (!$p) return false;
+        $tasks = $one("SELECT * FROM tasks WHERE project_id = ?", [$id]); $tids = array_map(fn($t) => (int)$t['id'], $tasks) ?: [0];
+        $in = implode(',', $tids);
+        $data = ['projects' => $p, 'tasks' => $tasks, 'task_comments' => $db->query("SELECT * FROM task_comments WHERE task_id IN ($in)")->fetchAll(),
+                 'project_members' => $one("SELECT * FROM project_members WHERE project_id = ?", [$id]),
+                 'entries_project' => array_map('intval', $db->query("SELECT id FROM timesheet_entries WHERE project_id = " . (int)$id)->fetchAll(PDO::FETCH_COLUMN))];
+        try { $data['task_followers'] = $db->query("SELECT * FROM task_followers WHERE task_id IN ($in)")->fetchAll(); } catch (Exception $e) {}
+        $label = $p[0]['name'] . ($tasks ? ' (' . count($tasks) . ' task' . (count($tasks) === 1 ? '' : 's') . ')' : '');
+    }
+    $db->prepare("INSERT INTO trash (kind, item_id, label, data, deleted_by, deleted_by_name) VALUES (?,?,?,?,?,?)")
+       ->execute([$kind, (int)$id, mb_substr($label, 0, 255), json_encode($data), (int)($actor['id'] ?? 0) ?: null, $actor['name'] ?? null]);
+    return true;
+}
+function trashRestoreRows($db, $table, $rows) {
+    foreach ($rows as $r) {
+        $cols = array_keys($r);
+        $have = $db->query("SHOW COLUMNS FROM `$table`")->fetchAll(PDO::FETCH_COLUMN);
+        $cols = array_values(array_intersect($cols, $have));
+        $db->prepare("INSERT IGNORE INTO `$table` (`" . implode('`,`', $cols) . "`) VALUES (" . implode(',', array_fill(0, count($cols), '?')) . ")")
+           ->execute(array_map(fn($c) => $r[$c], $cols));
+    }
+}
+
+if (in_array($action, ['confirm_project','load_templates','save_template','delete_template','create_from_template','load_filters','save_filter','delete_filter',
+                       'email_prefs','set_email_prefs','load_trash','restore_trash'], true)) {
+    $db = getDB(); $in = activityIn(); $me = activityMe($db); $uid = (int)$me['id'];
+    $posts = ['confirm_project','save_template','delete_template','create_from_template','save_filter','delete_filter','set_email_prefs','restore_trash'];
+    if (in_array($action, $posts, true) && $method !== 'POST') { http_response_code(405); echo json_encode(['success'=>false,'error'=>'Please refresh the page and try again.']); exit; }
+
+    if ($action === 'confirm_project') {
+        if (!isMgr($me)) { http_response_code(403); echo json_encode(['success'=>false,'error'=>'Only Managers, HR or Admin can confirm projects.']); exit; }
+        $pid = (int)($in['id'] ?? 0); $f = ['needs_review = 0']; $a = [];
+        if (in_array($in['billing_type'] ?? '', ['billable','nonbillable','marketing','growth'], true)) { $f[] = 'billing_type = ?'; $a[] = $in['billing_type']; }
+        if (isset($in['estimated_hours']) && $in['estimated_hours'] !== '') { $f[] = 'estimated_hours = ?'; $a[] = max(0, (float)$in['estimated_hours']); }
+        $a[] = $pid;
+        $db->prepare("UPDATE projects SET " . implode(', ', $f) . " WHERE id = ?")->execute($a);
+        echo json_encode(['success' => true]); exit;
+    }
+
+    // ── Templates ──
+    if ($action === 'load_templates') {
+        $ts = $db->query("SELECT t.*, u.name AS creator, (SELECT COUNT(*) FROM template_tasks x WHERE x.template_id = t.id) AS task_count FROM project_templates t LEFT JOIN users u ON u.id = t.created_by ORDER BY t.name")->fetchAll();
+        $tasks = $db->query("SELECT x.*, u.name AS assign_name FROM template_tasks x LEFT JOIN users u ON u.id = x.assign_user ORDER BY x.template_id, x.sort, x.id")->fetchAll();
+        $by = []; foreach ($tasks as $x) $by[(int)$x['template_id']][] = $x;
+        foreach ($ts as &$t) $t['tasks'] = $by[(int)$t['id']] ?? []; unset($t);
+        echo json_encode(['success' => true, 'templates' => $ts]); exit;
+    }
+    if ($action === 'save_template') {
+        if (!isMgr($me)) { http_response_code(403); echo json_encode(['success'=>false,'error'=>'Only Managers, HR or Admin can save templates.']); exit; }
+        $pq = $db->prepare("SELECT * FROM projects WHERE id = ?"); $pq->execute([(int)($in['project_id'] ?? 0)]); $p = $pq->fetch();
+        if (!$p) { echo json_encode(['success'=>false,'error'=>'Project not found.']); exit; }
+        $name = mb_substr(trim((string)($in['name'] ?? '')), 0, 160) ?: $p['name'];
+        $tq = $db->prepare("SELECT * FROM tasks WHERE project_id = ? ORDER BY COALESCE(start_date, due_date, DATE(created_at)), id"); $tq->execute([(int)$p['id']]); $tasks = $tq->fetchAll();
+        // Day offsets from the project's start (or its earliest task date)
+        $base = $p['start_date'] ?: null;
+        foreach ($tasks as $t) foreach (['start_date','due_date'] as $c) if ($t[$c] && (!$base || substr($t[$c], 0, 10) < $base)) $base = substr($t[$c], 0, 10);
+        $off = fn($d) => ($d && $base) ? (int)round((strtotime(substr($d, 0, 10)) - strtotime($base)) / 86400) : null;
+        $span = $p['due_date'] && $base ? $off($p['due_date']) : null;
+        $db->prepare("INSERT INTO project_templates (name, description, billing_type, span_days, estimated_hours, created_by) VALUES (?,?,?,?,?,?)")
+           ->execute([$name, $p['description'], $p['billing_type'], $span, $p['estimated_hours'], $uid]);
+        $tid = (int)$db->lastInsertId();
+        $ins = $db->prepare("INSERT INTO template_tasks (template_id,title,description,priority,billing_type,estimated_hours,recur,assign_mode,assign_user,start_offset,due_offset,sort) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)");
+        $mode = in_array($in['assign'] ?? 'same', ['same','starter','none'], true) ? ($in['assign'] ?? 'same') : 'same';
+        foreach ($tasks as $i => $t) {
+            $am = $mode === 'same' ? ($t['assigned_to'] ? 'person' : 'none') : $mode;
+            $ins->execute([$tid, preg_replace('/^\[GH-\d+\]\s*/', '', $t['title']), $t['description'], $t['priority'], $t['billing_type'], $t['estimated_hours'], $t['recur'] ?? null,
+                           $am, $am === 'person' ? $t['assigned_to'] : null, $off($t['start_date']), $off($t['due_date']), $i]);
+        }
+        echo json_encode(['success' => true, 'id' => $tid, 'tasks' => count($tasks)]); exit;
+    }
+    if ($action === 'delete_template') {
+        if (!isMgr($me)) { http_response_code(403); echo json_encode(['success'=>false]); exit; }
+        $id = (int)($in['id'] ?? 0);
+        $db->prepare("DELETE FROM template_tasks WHERE template_id = ?")->execute([$id]);
+        $db->prepare("DELETE FROM project_templates WHERE id = ?")->execute([$id]);
+        echo json_encode(['success' => true]); exit;
+    }
+    if ($action === 'create_from_template') {
+        $tq = $db->prepare("SELECT * FROM project_templates WHERE id = ?"); $tq->execute([(int)($in['template_id'] ?? 0)]); $tpl = $tq->fetch();
+        if (!$tpl) { echo json_encode(['success'=>false,'error'=>'Template not found.']); exit; }
+        $name = mb_substr(trim((string)($in['name'] ?? '')), 0, 255);
+        if ($name === '') { echo json_encode(['success'=>false,'error'=>'Give the new project a name.']); exit; }
+        $cid = (int)($in['client_id'] ?? 0) ?: null; $cname = null;
+        if ($cid) { $c = $db->prepare("SELECT name FROM clients WHERE id = ? AND active = 1"); $c->execute([$cid]); $cname = $c->fetchColumn(); if (!$cname) { echo json_encode(['success'=>false,'error'=>'Pick an active client.']); exit; } }
+        $start = cleanDate($in['start_date'] ?? '') ?: date('Y-m-d');
+        $at = fn($o) => $o === null ? null : date('Y-m-d', strtotime("$start " . ((int)$o >= 0 ? '+' : '') . (int)$o . ' days'));
+        $review = isMgr($me) ? 0 : 1;
+        $db->prepare("INSERT INTO projects (name, client_id, client_name, status, billing_type, start_date, due_date, description, created_by, estimated_hours, needs_review) VALUES (?,?,?,'active',?,?,?,?,?,?,?)")
+           ->execute([$name, $cid, $cname, $tpl['billing_type'] ?: 'billable', $start, $at($tpl['span_days']), $tpl['description'], $uid, $tpl['estimated_hours'], $review]);
+        $pid = (int)$db->lastInsertId();
+        ensureProjectMembers($db); addProjectMember($db, $pid, $uid);
+        $team = array_key_exists('user_ids', $in) ? teamIdList($in['user_ids']) : clientDefaultTeam($db, $cid);
+        foreach ($team as $m) addProjectMember($db, $pid, $m);
+        $tt = $db->prepare("SELECT * FROM template_tasks WHERE template_id = ? ORDER BY sort, id"); $tt->execute([(int)$tpl['id']]);
+        $ins = $db->prepare("INSERT INTO tasks (project_id,title,description,assigned_to,assigned_name,priority,stage,start_date,due_date,billing_type,estimated_hours,recur,created_by) VALUES (?,?,?,?,?,?,'todo',?,?,?,?,?,?)");
+        $n = 0;
+        foreach ($tt->fetchAll() as $x) {
+            $who = $x['assign_mode'] === 'starter' ? $uid : ($x['assign_mode'] === 'person' ? (int)$x['assign_user'] : 0);
+            $wn = null;
+            if ($who) { $w = $db->prepare("SELECT name FROM users WHERE id = ? AND status = 'active'"); $w->execute([$who]); $wn = $w->fetchColumn() ?: null; if (!$wn) $who = 0; }
+            $ins->execute([$pid, $x['title'], $x['description'], $who ?: null, $wn, $x['priority'] ?: 'medium', $at($x['start_offset']), $at($x['due_offset']), $x['billing_type'], $x['estimated_hours'], $x['recur'], $uid]);
+            if ($who) addProjectMember($db, $pid, $who);
+            $n++;
+        }
+        if ($review) foreach ($db->query("SELECT id FROM users WHERE status = 'active' AND role IN ('admin','hr','manager')")->fetchAll(PDO::FETCH_COLUMN) as $mid)
+            bell($db, $mid, $me, 'project_review', "{$me['name']} started a project: $name" . ($cname ? " ($cname)" : '') . ". Confirm its billing type and estimate.");
+        echo json_encode(['success' => true, 'id' => $pid, 'tasks' => $n, 'needs_review' => (bool)$review]); exit;
+    }
+
+    // ── Saved filters (each person's own) ──
+    if ($action === 'load_filters') { $q = $db->prepare("SELECT id, name, filters FROM saved_filters WHERE user_id = ? ORDER BY name"); $q->execute([$uid]); echo json_encode(['success' => true, 'filters' => $q->fetchAll()]); exit; }
+    if ($action === 'save_filter') {
+        $name = mb_substr(trim((string)($in['name'] ?? '')), 0, 80); $f = $in['filters'] ?? null;
+        if ($name === '' || !is_array($f)) { echo json_encode(['success'=>false,'error'=>'Name the filter.']); exit; }
+        $db->prepare("DELETE FROM saved_filters WHERE user_id = ? AND name = ?")->execute([$uid, $name]);
+        $db->prepare("INSERT INTO saved_filters (user_id, name, filters) VALUES (?,?,?)")->execute([$uid, $name, json_encode($f)]);
+        echo json_encode(['success' => true, 'id' => (int)$db->lastInsertId()]); exit;
+    }
+    if ($action === 'delete_filter') { $db->prepare("DELETE FROM saved_filters WHERE id = ? AND user_id = ?")->execute([(int)($in['id'] ?? 0), $uid]); echo json_encode(['success' => true]); exit; }
+
+    // ── Email settings (your own) ──
+    if ($action === 'email_prefs') { echo json_encode(['success' => true, 'email_tasks' => (int)($me['email_tasks'] ?? 1), 'email_digest' => (int)($me['email_digest'] ?? 1), 'email' => $me['email']]); exit; }
+    if ($action === 'set_email_prefs') {
+        $f = []; $a = [];
+        foreach (['email_tasks','email_digest'] as $k) if (isset($in[$k])) { $f[] = "$k = ?"; $a[] = !empty($in[$k]) && $in[$k] !== '0' ? 1 : 0; }
+        if ($f) { $a[] = $uid; $db->prepare("UPDATE users SET " . implode(', ', $f) . " WHERE id = ?")->execute($a); }
+        echo json_encode(['success' => true]); exit;
+    }
+
+    // ── Trash ──
+    $db->exec("DELETE FROM trash WHERE deleted_at < (NOW() - INTERVAL 30 DAY)");
+    if ($action === 'load_trash') {
+        $sql = "SELECT id, kind, item_id, label, deleted_by_name, deleted_at FROM trash" . (isMgr($me) ? '' : ' WHERE deleted_by = ' . $uid) . " ORDER BY deleted_at DESC LIMIT 200";
+        echo json_encode(['success' => true, 'items' => $db->query($sql)->fetchAll()]); exit;
+    }
+    if ($action === 'restore_trash') {
+        $q = $db->prepare("SELECT * FROM trash WHERE id = ?"); $q->execute([(int)($in['id'] ?? 0)]); $tr = $q->fetch();
+        if (!$tr) { echo json_encode(['success'=>false,'error'=>'Not in the trash anymore.']); exit; }
+        if (!isMgr($me) && (int)$tr['deleted_by'] !== $uid) { http_response_code(403); echo json_encode(['success'=>false,'error'=>'You can only restore what you deleted.']); exit; }
+        $d = json_decode($tr['data'], true) ?: [];
+        if ($tr['kind'] === 'task') {
+            $pid = (int)($d['tasks'][0]['project_id'] ?? 0);
+            $pq = $db->prepare("SELECT id FROM projects WHERE id = ?"); $pq->execute([$pid]);
+            if (!$pq->fetchColumn()) { echo json_encode(['success'=>false,'error'=>"Its project is gone. Restore the project first."]); exit; }
+        }
+        $db->beginTransaction();
+        try {
+            foreach (['projects','tasks','task_comments','task_followers','project_members'] as $tb) if (!empty($d[$tb])) trashRestoreRows($db, $tb, $d[$tb]);
+            if (!empty($d['entries_project'])) $db->exec("UPDATE timesheet_entries SET project_id = " . (int)$tr['item_id'] . " WHERE project_id IS NULL AND id IN (" . implode(',', array_map('intval', $d['entries_project'])) . ")");
+            $db->prepare("DELETE FROM trash WHERE id = ?")->execute([(int)$tr['id']]);
+            $db->commit();
+        } catch (Exception $e) { $db->rollBack(); echo json_encode(['success'=>false,'error'=>"Couldn't restore it: " . $e->getMessage()]); exit; }
+        echo json_encode(['success' => true, 'kind' => $tr['kind'], 'id' => (int)$tr['item_id']]); exit;
+    }
+}
+
 const TIMER_LONG = 12 * 3600;   // longer than this asks before adding (forgotten timers)
 
 if (in_array($action, ['timer_status','timer_options','timer_start','timer_stop','timer_discard','timer_idle','timer_update'], true)) {
@@ -3247,6 +3514,7 @@ if (($method === 'GET' && in_array($action, ['add_project','archive_project','de
         if ($startDate && $dueDate && $startDate > $dueDate) { echo json_encode(['success'=>false,'error'=>'The start date is after the due date.']); exit; }
         $description = trim($body['description']  ?? '') ?: null;
         $createdBy   = (int)($body['created_by']  ?? 0);
+        if (!isMgr($AUTH)) $createdBy = (int)$AUTH['id'];
         $estHours    = isset($body['estimated_hours']) && $body['estimated_hours'] !== '' ? (float)$body['estimated_hours'] : null;
         if (!$name || !$createdBy) { echo json_encode(['success'=>false,'error'=>'name and created_by required']); exit; }
         try { $db->exec("ALTER TABLE projects ADD COLUMN estimated_hours DECIMAL(8,2) DEFAULT NULL"); } catch(Exception $e) {}
@@ -3254,6 +3522,11 @@ if (($method === 'GET' && in_array($action, ['add_project','archive_project','de
            ->execute([$name,$clientId,$clientName,$status,$billingType,$dueDate,$description,$createdBy,$estHours]);
         $newProjectId = (int)$db->lastInsertId();
         if ($startDate) $db->prepare("UPDATE projects SET start_date = ? WHERE id = ?")->execute([$startDate, $newProjectId]);
+        if (!isMgr($AUTH)) {   // started by an employee: a manager confirms billing type + estimate
+            $db->prepare("UPDATE projects SET needs_review = 1 WHERE id = ?")->execute([$newProjectId]);
+            foreach ($db->query("SELECT id FROM users WHERE status = 'active' AND role IN ('admin','hr','manager')")->fetchAll(PDO::FETCH_COLUMN) as $mid)
+                bell($db, $mid, $AUTH, 'project_review', "{$AUTH['name']} started a project: $name" . ($clientName ? " ($clientName)" : '') . ". Confirm its billing type and estimate.");
+        }
         ensureProjectMembers($db);
         addProjectMember($db, $newProjectId, $createdBy);
         // No team sent (older callers, automations): start with the client's saved team
@@ -3289,6 +3562,7 @@ if (($method === 'GET' && in_array($action, ['add_project','archive_project','de
            ->execute([$projectId,$title,$description,$assignedTo,$assignedName,$priority,$stage,$dueDate,$billingType,$estHours,$createdBy]);
         $taskId=(int)$db->lastInsertId();
         if ($startDate) $db->prepare("UPDATE tasks SET start_date = ? WHERE id = ?")->execute([$startDate, $taskId]);
+        if (in_array($body['recur'] ?? '', ['weekly','biweekly','monthly','quarterly'], true)) $db->prepare("UPDATE tasks SET recur = ? WHERE id = ?")->execute([$body['recur'], $taskId]);
         if ($assignedTo) addProjectMember($db, $projectId, $assignedTo);
         // Activity log
         $actorName=trim($body['actor_name']??'') ?: 'Someone';
@@ -3320,6 +3594,7 @@ if (($method === 'GET' && in_array($action, ['add_project','archive_project','de
         }
         if (isset($body['due_date']))      { $fields[]='due_date = ?';      $params[]=$body['due_date']?:null; }
         if (array_key_exists('start_date', $body)) { $fields[]='start_date = ?'; $params[]=cleanDate($body['start_date']); }
+        if (array_key_exists('recur', $body)) { $fields[]='recur = ?'; $params[]=in_array($body['recur'], ['weekly','biweekly','monthly','quarterly'], true) ? $body['recur'] : null; }
         if (array_key_exists('start_date', $body) || isset($body['due_date'])) {
             $cur = $db->prepare("SELECT start_date, due_date FROM tasks WHERE id = ?"); $cur->execute([$id]); $cr = $cur->fetch() ?: [];
             $sd = array_key_exists('start_date', $body) ? cleanDate($body['start_date']) : ($cr['start_date'] ?? null);
@@ -3332,6 +3607,7 @@ if (($method === 'GET' && in_array($action, ['add_project','archive_project','de
         $params[]=$id;
         $pa = $db->prepare("SELECT assigned_to FROM tasks WHERE id = ?"); $pa->execute([$id]); $prevAssignee = (int)$pa->fetchColumn();
         $db->prepare("UPDATE tasks SET ".implode(',',$fields)." WHERE id=?")->execute($params);
+        $nextTask = (isset($body['stage']) && $body['stage'] === 'done') ? recurSpawn($db, $id, (int)($AUTH['id'] ?? 0), $AUTH['name'] ?? '') : 0;
         if (!empty($body['assigned_to']) && (int)$body['assigned_to'] && (int)$body['assigned_to'] !== $prevAssignee) {
             $pj = $db->prepare("SELECT project_id FROM tasks WHERE id = ?");
             $pj->execute([$id]);
@@ -3348,7 +3624,7 @@ if (($method === 'GET' && in_array($action, ['add_project','archive_project','de
             $db->prepare("INSERT INTO task_comments (task_id,user_id,user_name,comment,is_activity) VALUES (?,?,?,?,1)")
                ->execute([$id,$actorId,$actorName,"Moved to ".$stageMap[$body['stage']]]);
         }
-        echo json_encode(['success'=>true]);
+        echo json_encode(['success'=>true,'next_task'=>$nextTask ?: null]);
         exit;
     }
     if ($action === 'set_project_est_hours') {
@@ -3369,7 +3645,9 @@ if (($method === 'GET' && in_array($action, ['add_project','archive_project','de
         $db->prepare("INSERT INTO task_comments (task_id,user_id,user_name,comment,is_activity) VALUES (?,?,?,?,0)")
            ->execute([$taskId,$userId,$userName,$comment]);
         $newCommentId = (int)$db->lastInsertId();
-        notifyTask($db, $taskId, $userId, $userName, 'comment', $comment);
+        $mentioned = mentionedIds($db, $comment, $userId);
+        notifyTask($db, $taskId, $userId, $userName, 'comment', $comment, null, $mentioned);
+        if ($mentioned) notifyTask($db, $taskId, $userId, $userName, 'mention', $comment, $mentioned);
         echo json_encode(['success'=>true,'id'=>$newCommentId]);
         exit;
     }
@@ -3411,6 +3689,7 @@ if (($method === 'GET' && in_array($action, ['add_project','archive_project','de
         if (!in_array($role->fetchColumn(), ['admin','hr','manager'])) { echo json_encode(['success'=>false,'error'=>'Only Managers, HR or Admin can delete projects']); exit; }
         ensureEntryColumns($db);
         $ids = [];
+        trashSnapshot($db, 'project', $id, $AUTH);
         $db->beginTransaction();
         try {
             $taskIds = $db->prepare("SELECT id FROM tasks WHERE project_id = ?");
@@ -3430,7 +3709,7 @@ if (($method === 'GET' && in_array($action, ['add_project','archive_project','de
             $db->rollBack();
             echo json_encode(['success'=>false,'error'=>'Delete failed: '.$e->getMessage()]); exit;
         }
-        echo json_encode(['success'=>true,'tasks_deleted'=>count($ids)]);
+        echo json_encode(['success'=>true,'tasks_deleted'=>count($ids),'trash'=>true]);
         exit;
     }
 
@@ -3511,9 +3790,10 @@ if (($method === 'GET' && in_array($action, ['add_project','archive_project','de
         $taskId = (int)($body['task_id'] ?? 0);
         if (!$taskId) { echo json_encode(['success'=>false,'error'=>'task_id required']); exit; }
         if (!canTouchTask($db, $AUTH, $taskId, 'delete')) { http_response_code(403); echo json_encode(['success'=>false,'error'=>'Only Managers, HR, Admin or the person who created it can delete this task.']); exit; }
+        trashSnapshot($db, 'task', $taskId, $AUTH);
         $db->prepare("DELETE FROM task_comments WHERE task_id=?")->execute([$taskId]);
         $db->prepare("DELETE FROM tasks WHERE id=?")->execute([$taskId]);
-        echo json_encode(['success'=>true]);
+        echo json_encode(['success'=>true,'trash'=>true]);
         exit;
     }
 
@@ -3687,6 +3967,7 @@ if ($method === 'POST') {
     // ── UPDATE PROJECT ────────────────────────────────────────────────────────
     if ($action === 'update_project') {
         $id     = (int)($body['id'] ?? 0);
+        if ($id) $db->prepare("UPDATE projects SET needs_review = 0 WHERE id = ?")->execute([$id]);   // a manager saving it = confirmed
         if (!$id) { echo json_encode(['success'=>false,'error'=>'id required']); exit; }
         $ex = $db->prepare("SELECT id FROM projects WHERE id = ?"); $ex->execute([$id]);
         if (!$ex->fetchColumn()) { echo json_encode(['success'=>false,'error'=>'Project not found']); exit; }
@@ -3850,7 +4131,9 @@ if ($method === 'POST') {
         $db->prepare("INSERT INTO task_comments (task_id,user_id,user_name,comment,is_activity) VALUES (?,?,?,?,0)")
            ->execute([$taskId,$userId,$userName,$comment]);
         $newCommentId = (int)$db->lastInsertId();
-        notifyTask($db, $taskId, $userId, $userName, 'comment', $comment);
+        $mentioned = mentionedIds($db, $comment, $userId);
+        notifyTask($db, $taskId, $userId, $userName, 'comment', $comment, null, $mentioned);
+        if ($mentioned) notifyTask($db, $taskId, $userId, $userName, 'mention', $comment, $mentioned);
         echo json_encode(['success'=>true,'id'=>$newCommentId]);
         exit;
     }
@@ -4929,7 +5212,7 @@ function ensureEntryColumns($db) {
 // Pay period containing a date — calculated from the first period (Apr 27 2026), no end date
 // Notify people about a task: everyone on the task's project, the person assigned and followers
 // (never the person who did it). $only limits it to specific people (e.g. the new assignee).
-function notifyTask($db, $taskId, $actorId, $actorName, $kind, $text = null, $only = null) {
+function notifyTask($db, $taskId, $actorId, $actorName, $kind, $text = null, $only = null, $skip = []) {
     try {
         $t = $db->prepare("SELECT id, title, project_id, assigned_to FROM tasks WHERE id = ?"); $t->execute([(int)$taskId]);
         if (!($task = $t->fetch())) return;
@@ -4941,7 +5224,7 @@ function notifyTask($db, $taskId, $actorId, $actorName, $kind, $text = null, $on
             try { $f = $db->prepare("SELECT user_id FROM task_followers WHERE task_id = ?"); $f->execute([(int)$taskId]);
                   $ids = array_merge($ids, array_map('intval', $f->fetchAll(PDO::FETCH_COLUMN))); } catch (Throwable $e) {}
         }
-        $ids = array_values(array_unique(array_filter($ids, function($i) use ($actorId) { return $i > 0 && $i !== (int)$actorId; })));
+        $ids = array_values(array_unique(array_filter($ids, function($i) use ($actorId, $skip) { return $i > 0 && $i !== (int)$actorId && !in_array($i, $skip, true); })));
         if (!$ids) return;
         $in = implode(',', array_fill(0, count($ids), '?'));
         $a = $db->prepare("SELECT id FROM users WHERE status = 'active' AND id IN ($in)"); $a->execute($ids);
@@ -4950,8 +5233,12 @@ function notifyTask($db, $taskId, $actorId, $actorName, $kind, $text = null, $on
         }
         $msg = $text !== null ? (function_exists('mb_substr') ? mb_substr(trim($text), 0, 300) : substr(trim($text), 0, 300)) : null;
         $ins = $db->prepare("INSERT INTO notifications (user_id, actor_id, actor_name, kind, task_id, project_id, message) VALUES (?,?,?,?,?,?,?)");
-        foreach ($a->fetchAll(PDO::FETCH_COLUMN) as $uid)
+        $sent = [];
+        foreach ($a->fetchAll(PDO::FETCH_COLUMN) as $uid) {
             $ins->execute([(int)$uid, (int)$actorId ?: null, $actorName ?: 'Someone', $kind, (int)$taskId, (int)$task['project_id'], $msg]);
+            $sent[] = (int)$uid;
+        }
+        if (in_array($kind, ['assigned', 'mention'], true)) taskEmailPeople($db, $sent, $kind, $taskId, $actorName ?: 'Someone', (string)$msg);
     } catch (Throwable $e) { error_log('notifyTask: ' . $e->getMessage()); }
 }
 

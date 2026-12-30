@@ -3458,6 +3458,10 @@ function backDash(){
 // Checked every 30 seconds while signed in; new ones pop up in the corner.
 let _nt={items:[],lastId:null,timer:null,busy:false};
 function startNotifications(){
+  const tm=String(location.hash||"").match(/^#task-(\d+)$/);
+  if(tm){history.replaceState(null,"",location.pathname+location.search);setTimeout(async()=>{
+    if(["admin","hr","manager"].includes(cur.role)) switchTab('projects'); else openEmployeeProjects();
+    setTimeout(()=>_pmOpenTask(parseInt(tm[1])),1500);},600);}
   const hm=String(location.hash||"").match(/^#ticket-(\d+)$/);
   if(hm){history.replaceState(null,"",location.pathname+location.search);setTimeout(async()=>{await goTickets();openTicket(parseInt(hm[1]));},600);}
   if(_nt.timer)clearInterval(_nt.timer);
@@ -3469,6 +3473,8 @@ function ntText(n){
   const who=escHtml(n.actor_name||"Someone"), task=escHtml(n.task_title||"a task");
   if(n.kind==="assigned") return `<b>${who}</b> assigned you <b>${task}</b>`;
   if(n.kind==="time_off") return `🌴 ${escHtml(n.message||"Time off update")}`;
+  if(n.kind==="mention") return `💬 <b>${who}</b> mentioned you on <b>${task}</b>`;
+  if(n.kind==="project_review") return `📁 ${escHtml(n.message||"A project needs review")}`;
   if(n.kind==="ticket") return `🎫 New support request from <b>${escHtml(n.ticket_client||n.actor_name||"a client")}</b>: <b>${escHtml(n.ticket_subject||n.message||"")}</b>`;
   if(n.kind==="ticket_paid") return `💳 <b>${escHtml(n.ticket_client||n.actor_name||"A client")}</b> bought hours online: <b>${escHtml(n.message||"")}</b>`;
   if(n.kind==="ticket_reply") return `💬 <b>${escHtml(n.actor_name||"The client")}</b> (${escHtml(n.ticket_client||"client")}) replied on <b>${escHtml(n.ticket_subject||"")}</b>`;
@@ -3515,7 +3521,7 @@ function showNotifPop(n){
     setTimeout(()=>el.remove(),90000);
     return;
   }
-  el.innerHTML=`<div>${ntText(n)}</div>${n.message&&n.kind!=="time_off"?`<div class="nt-msg">${escHtml(n.message)}</div>`:""}<div class="nt-msg" style="font-size:.68rem;margin-top:.3rem">${escHtml(n.project_name||"")} · click to open</div>`;
+  el.innerHTML=`<div>${ntText(n)}</div>${n.message&&n.kind!=="time_off"&&n.kind!=="project_review"?`<div class="nt-msg">${escHtml(n.message)}</div>`:""}<div class="nt-msg" style="font-size:.68rem;margin-top:.3rem">${escHtml(n.project_name||"")} · click to open</div>`;
   el.onclick=()=>{el.remove();openNotif(n);};
   box.appendChild(el);
   setTimeout(()=>el.remove(),10000);
@@ -3525,9 +3531,10 @@ function renderNotifPanel(){
   const items=_nt.items||[];
   p.innerHTML=`<div style="display:flex;justify-content:space-between;align-items:center;padding:.6rem .85rem;border-bottom:1px solid var(--border)">
       <b style="font-size:.85rem">Notifications</b>
+      <a href="#" style="font-size:.72rem;color:var(--mid);margin-left:auto;margin-right:.7rem" onclick="event.preventDefault();openEmailPrefs()">✉ Email settings</a>
       ${items.some(n=>!n.read_at)?`<a href="#" style="font-size:.74rem;color:var(--teal)" onclick="event.preventDefault();markAllNotifsRead()">Mark all read</a>`:""}
     </div>`+(items.length?items.map((n,i)=>`<div class="nt-item${n.read_at?"":" unread"}" onclick="openNotifAt(${i})">
-      <div>${ntText(n)}</div>${n.message?`<div class="nt-msg">${escHtml(n.message)}</div>`:""}
+      <div>${ntText(n)}</div>${n.message&&n.kind!=="time_off"&&n.kind!=="project_review"?`<div class="nt-msg">${escHtml(n.message)}</div>`:""}
       <div class="nt-time">${escHtml(n.project_name||"")}${n.project_name?" · ":""}${ntAgo(n.created_at)}</div></div>`).join("")
       :`<div style="padding:1.5rem;text-align:center;color:var(--mid);font-size:.82rem">No notifications yet. You'll see comments on your tasks and projects here.</div>`);
 }
@@ -3552,6 +3559,7 @@ function markNotifRead(n){
 }
 async function openNotif(n){
   markNotifRead(n);
+  if(n.kind==="project_review"){switchTab('projects');return;}
   if(n.kind==="time_off"){
     if(["admin","hr","manager"].includes(cur.role)&&/requested/.test(n.message||"")){switchTab('projects');setTimeout(()=>_pmWorkload(),900);}
     else openTimeOff();
@@ -4475,11 +4483,261 @@ function pmNavRender(){
     ${tab('projects','📁 Projects',v==='projects'||v==='detail','_pmProjectsView()')}
     ${tab('board','▦ Task board',v==='board'&&!_pm.activeProject,"_pm.activeProject=null;_pm.view='board';_renderPMBoard()")}
     ${tab('mytasks','✓ My Tasks',v==='mytasks',"_pmMyTasks('open')",myOpen)}
+    ${tab('alltasks','☰ All tasks',v==='alltasks',"_pmAllTasks()")}
     ${["admin","hr","manager"].includes(cur.role)?tab('workload','👥 Workload',v==='workload',"_pmWorkload()"):''}
     ${tab('tickets','🎫 Ticketing',v==='tickets','goTickets()',_tk.openCount,true)}
   </div>`;
 }
 function pmRoot(){setTimeout(pmNavRender,0);return document.getElementById('projects-root');}
+// ── PROJECTS & TASKS extras: repeats, mentions, ⋯ menu, templates, trash, email, All tasks views ──
+const RECUR_OPTS=[["","Doesn't repeat"],["weekly","Every week"],["biweekly","Every 2 weeks"],["monthly","Every month"],["quarterly","Every 3 months"]];
+function mentionHtml(text){
+  let h=escHtml(text||"");
+  const names=(EMPS||[]).map(e=>e.name).filter(Boolean).sort((a,b)=>b.length-a.length);
+  names.forEach(n=>{const first=n.split(" ")[0];[n,first].forEach(x=>{const re=new RegExp("@"+x.replace(/[.*+?^${}()|[\]\\]/g,"\\$&")+"\\b","gi");h=h.replace(re,m=>`<b style="color:var(--teal)">${m}</b>`);});});
+  return h;
+}
+function mentionSuggest(inp){
+  let box=document.getElementById("mention-box"); if(box) box.remove();
+  const v=inp.value.slice(0,inp.selectionStart); const m=v.match(/@([\w'-]*)$/); if(!m) return;
+  const q=m[1].toLowerCase();
+  const list=(EMPS||[]).filter(e=>e.active!==false&&(e.name||"").toLowerCase().split(" ").some(w=>w.startsWith(q))).slice(0,6);
+  if(!list.length) return;
+  box=document.createElement("div"); box.id="mention-box";
+  const r=inp.getBoundingClientRect();
+  box.style.cssText=`position:fixed;left:${r.left}px;top:${r.bottom+4}px;z-index:600;background:var(--bg);border:1px solid var(--border);border-radius:8px;box-shadow:0 8px 24px rgba(0,0,0,.18);min-width:200px;overflow:hidden`;
+  box.innerHTML=list.map(e=>`<div data-n="${escHtml(e.name)}" style="padding:.4rem .7rem;font-size:.82rem;cursor:pointer" onmouseover="this.style.background='var(--hover)'" onmouseout="this.style.background=''">${escHtml(e.name)}</div>`).join("");
+  box.onmousedown=ev=>{const n=ev.target.dataset&&ev.target.dataset.n; if(!n) return; ev.preventDefault();
+    const pos=inp.selectionStart; const before=inp.value.slice(0,pos).replace(/@([\w'-]*)$/,"@"+n+" "); inp.value=before+inp.value.slice(pos); inp.focus(); inp.selectionStart=inp.selectionEnd=before.length; box.remove();};
+  document.body.appendChild(box);
+  setTimeout(()=>{const off=()=>{const b=document.getElementById("mention-box");if(b)b.remove();document.removeEventListener("click",off);};document.addEventListener("click",off);},0);
+}
+function pmCardMenu(ev,pid){
+  ev.stopPropagation();
+  let m=document.getElementById("pm-card-menu"); if(m) m.remove();
+  const p=_pm.projects.find(x=>x.id===pid)||{};
+  m=document.createElement("div"); m.id="pm-card-menu";
+  const r=ev.target.getBoundingClientRect();
+  m.style.cssText=`position:fixed;left:${Math.min(r.left,window.innerWidth-200)}px;top:${r.bottom+4}px;z-index:600;background:var(--bg);border:1px solid var(--border);border-radius:8px;box-shadow:0 8px 24px rgba(0,0,0,.18);min-width:180px;overflow:hidden;font-size:.82rem`;
+  const item=(l,fn,red)=>`<div onclick="document.getElementById('pm-card-menu').remove();${fn}" style="padding:.45rem .8rem;cursor:pointer;${red?'color:#ef4444':''}" onmouseover="this.style.background='var(--hover)'" onmouseout="this.style.background=''">${l}</div>`;
+  m.innerHTML=item("✏️ Edit",`_pmEditProjectModal(${pid})`)+(String(p.needs_review)==='1'?item("✅ Confirm billing & estimate",`_pmEditProjectModal(${pid})`):"")
+    +item("📋 Save as template",`saveAsTemplate(${pid})`)+item("🗄 Archive",`_pmArchiveProject(${pid})`)+item("🗑 Delete",`_pmDeleteProject(${pid})`,true);
+  document.body.appendChild(m);
+  setTimeout(()=>{const off=()=>{const b=document.getElementById("pm-card-menu");if(b)b.remove();document.removeEventListener("click",off);};document.addEventListener("click",off);},0);
+}
+// Templates
+async function saveAsTemplate(pid){
+  const p=_pm.projects.find(x=>x.id===pid)||{};
+  const name=prompt("Name this template (its tasks, estimates, dates and owners are copied):",p.name||""); if(name===null) return;
+  const r=await api({action:"save_template",project_id:pid,name,assign:"same"});
+  showToast(r.ok?`Template saved with ${r.tasks} task${r.tasks===1?"":"s"}. Use it from 📋 From template.`:(r.error||"Couldn't save it."));
+}
+async function openTemplates(){
+  const r=await fetch(`${API_BASE}?action=load_templates&t=${Date.now()}`).then(x=>x.json()).catch(()=>null);
+  const ts=(r&&r.templates)||[]; const mgr=["admin","hr","manager"].includes(cur.role);
+  const inp="width:100%;background:var(--hover);border:1px solid var(--border);border-radius:8px;padding:.45rem .6rem;color:var(--dark);font-size:.85rem;box-sizing:border-box";
+  const clients=(CLIENTS||[]).filter(c=>c.active!==0&&c.active!=="0");
+  _modal("tpl-modal",`<h3 style="margin:0 0 .3rem">📋 Start from a template</h3>
+    <p style="margin:0 0 .8rem;color:var(--mid);font-size:.8rem">Templates copy a project's tasks, estimates and owners, with dates counted from the start date you pick.${mgr?" To make one, use ⋯ → Save as template on any project.":""}</p>
+    ${ts.length?`<label style="font-size:.78rem;font-weight:600">Template<select id="tpl-id" style="${inp}" onchange="tplPreview()">${ts.map(t=>`<option value="${t.id}">${escHtml(t.name)} (${t.task_count} task${t.task_count==1?"":"s"})</option>`).join("")}</select></label>
+    <div id="tpl-preview" style="font-size:.76rem;color:var(--mid);margin:.4rem 0 .6rem;max-height:140px;overflow:auto"></div>
+    <label style="font-size:.78rem;font-weight:600">New project name<input id="tpl-name" style="${inp}" placeholder="e.g. Acme sub-account setup"></label>
+    <div style="display:flex;gap:.6rem;margin-top:.5rem"><label style="flex:2;font-size:.78rem;font-weight:600">Client<select id="tpl-client" style="${inp}"><option value="">Pick a client…</option>${clients.map(c=>`<option value="${c.id}">${escHtml(c.name)}</option>`).join("")}</select></label>
+      <label style="flex:1;font-size:.78rem;font-weight:600">Start date<input type="date" id="tpl-start" value="${new Date().toLocaleDateString("en-CA")}" style="${inp}"></label></div>
+    <div style="display:flex;gap:.5rem;justify-content:space-between;margin-top:.9rem">${mgr?`<button class="btn btn-outline" style="color:#ef4444;border-color:#ef444455" onclick="tplDelete()">Delete template</button>`:"<span></span>"}
+      <span><button class="btn btn-outline" onclick="document.getElementById('tpl-modal').remove()">Cancel</button> <button class="btn btn-primary" onclick="tplCreate()">Create project</button></span></div>`
+    :`<div style="color:var(--mid);font-size:.84rem">No templates yet.${mgr?" Open ⋯ on a project you repeat and choose <b>Save as template</b>.":" Ask a manager to save one."}</div><div style="text-align:right;margin-top:.8rem"><button class="btn btn-outline" onclick="document.getElementById('tpl-modal').remove()">Close</button></div>`}`,560);
+  _tplCache=ts; if(ts.length) tplPreview();
+}
+let _tplCache=[];
+function tplPreview(){
+  const t=_tplCache.find(x=>String(x.id)===document.getElementById("tpl-id").value); if(!t) return;
+  document.getElementById("tpl-preview").innerHTML=t.tasks.map(x=>`• ${escHtml(x.title)}${x.estimated_hours?` · ${parseFloat(x.estimated_hours)}h`:""}${x.due_offset!=null?` · due day ${x.due_offset+1}`:""}${x.assign_mode==="person"&&x.assign_name?` · ${escHtml(x.assign_name)}`:x.assign_mode==="starter"?" · whoever starts it":""}${x.recur?` · repeats ${x.recur}`:""}`).join("<br>")||"No tasks";
+}
+async function tplCreate(){
+  const name=document.getElementById("tpl-name").value.trim(), client=document.getElementById("tpl-client").value;
+  if(!name){showToast("Give the new project a name.");return;}
+  if(!client){showToast("Pick the client it's for.");return;}
+  const r=await api({action:"create_from_template",template_id:document.getElementById("tpl-id").value,name,client_id:client,start_date:document.getElementById("tpl-start").value});
+  if(!r.ok){showToast(r.error||"Couldn't create it.");return;}
+  document.getElementById("tpl-modal").remove();
+  showToast(`Project created with ${r.tasks} task${r.tasks===1?"":"s"}.${r.needs_review?" A manager will confirm the billing type and estimate.":""}`);
+  await renderProjects(); _pmProjectBoard(r.id);
+}
+async function tplDelete(){
+  if(!confirm("Delete this template? Projects already made from it stay.")) return;
+  const r=await api({action:"delete_template",id:document.getElementById("tpl-id").value}); if(r.ok) openTemplates();
+}
+// Trash
+async function openTrash(){
+  const r=await fetch(`${API_BASE}?action=load_trash&t=${Date.now()}`).then(x=>x.json()).catch(()=>null);
+  const items=(r&&r.items)||[];
+  _modal("trash-modal",`<h3 style="margin:0 0 .3rem">🗑 Trash</h3><p style="margin:0 0 .8rem;color:var(--mid);font-size:.8rem">Deleted projects and tasks stay here for 30 days.${["admin","hr","manager"].includes(cur.role)?"":" You see what you deleted."}</p>
+    ${items.length?items.map(i=>`<div style="display:flex;gap:.5rem;align-items:center;padding:.4rem 0;border-bottom:1px solid var(--border);font-size:.82rem">
+      <span style="width:62px;color:var(--mid);font-size:.72rem;text-transform:uppercase">${i.kind}</span><span style="flex:1"><b>${escHtml(i.label||"")}</b><div style="font-size:.72rem;color:var(--mid)">Deleted ${escHtml(String(i.deleted_at||"").slice(0,16))}${i.deleted_by_name?" by "+escHtml(i.deleted_by_name):""}</div></span>
+      <button class="btn btn-outline" style="font-size:.74rem;padding:.25rem .6rem" onclick="restoreTrash(${i.id})">Restore</button></div>`).join(""):`<div style="color:var(--mid);font-size:.84rem">The trash is empty.</div>`}
+    <div style="text-align:right;margin-top:.8rem"><button class="btn btn-outline" onclick="document.getElementById('trash-modal').remove()">Close</button></div>`,560);
+}
+async function restoreTrash(id){
+  const r=await api({action:"restore_trash",id});
+  if(!r.ok){showToast(r.error||"Couldn't restore it.");return;}
+  showToast(r.kind==="project"?"Project restored with its tasks.":"Task restored.");
+  await renderProjects(); openTrash();
+}
+// Email settings
+async function openEmailPrefs(){
+  const r=await fetch(`${API_BASE}?action=email_prefs&t=${Date.now()}`).then(x=>x.json()).catch(()=>null)||{};
+  _modal("ep-modal",`<h3 style="margin:0 0 .3rem">✉ Task emails</h3><p style="margin:0 0 .8rem;color:var(--mid);font-size:.8rem">Sent to ${escHtml(r.email||"your email")}. The bell keeps working either way.</p>
+    <label style="display:flex;gap:.5rem;align-items:flex-start;font-size:.85rem;margin-bottom:.6rem"><input type="checkbox" id="ep-tasks" ${r.email_tasks!==0?"checked":""}> <span><b>Right away</b> when someone assigns you a task or @mentions you</span></label>
+    <label style="display:flex;gap:.5rem;align-items:flex-start;font-size:.85rem"><input type="checkbox" id="ep-digest" ${r.email_digest!==0?"checked":""}> <span><b>Morning digest</b> at the start of your workday: your overdue tasks, today's and the next two days'</span></label>
+    <div style="text-align:right;margin-top:1rem"><button class="btn btn-outline" onclick="document.getElementById('ep-modal').remove()">Cancel</button> <button class="btn btn-primary" onclick="saveEmailPrefs()">Save</button></div>`,460);
+}
+async function saveEmailPrefs(){
+  const r=await api({action:"set_email_prefs",email_tasks:document.getElementById("ep-tasks").checked?1:0,email_digest:document.getElementById("ep-digest").checked?1:0});
+  if(r.ok){document.getElementById("ep-modal").remove();showToast("Email settings saved.");}else showToast(r.error||"Couldn't save.");
+}
+
+// ── ALL TASKS: table, calendar, timeline, with filters you can save ──
+const _at={view:'table',f:{who:'all',client:'',project:'',stage:'open',due:'any',q:''},month:null,saved:[]};
+function atFiltered(){
+  const f=_at.f, me=String(myDbId()), today=new Date().toLocaleDateString('en-CA');
+  const wk=new Date();wk.setDate(wk.getDate()+((7-wk.getDay())%7));const weekEnd=wk.toLocaleDateString('en-CA');
+  const n7=new Date();n7.setDate(n7.getDate()+7);const next7=n7.toLocaleDateString('en-CA');
+  return (_pm.tasks||[]).filter(t=>{
+    const p=_pm.projects.find(x=>x.id===parseInt(t.project_id))||{};
+    const due=t.due_date?String(t.due_date).slice(0,10):'';
+    if(f.who==='me'&&String(t.assigned_to||'')!==me) return false;
+    if(f.who==='none'&&t.assigned_to) return false;
+    if(f.who&&!['all','me','none'].includes(f.who)&&String(t.assigned_to||'')!==String(f.who).replace(/^e/,'')) return false;
+    if(f.client&&String(p.client_name||'')!==f.client) return false;
+    if(f.project&&String(t.project_id)!==String(f.project)) return false;
+    if(f.stage==='open'&&t.stage==='done') return false;
+    if(f.stage==='done'&&t.stage!=='done') return false;
+    if(f.due==='overdue'&&!(due&&due<today&&t.stage!=='done')) return false;
+    if(f.due==='week'&&!(due&&due<=weekEnd)) return false;
+    if(f.due==='next7'&&!(due&&due>=today&&due<=next7)) return false;
+    if(f.due==='none'&&due) return false;
+    if(f.q&&!(`${t.title} ${p.name||''} ${p.client_name||''}`.toLowerCase().includes(f.q.toLowerCase()))) return false;
+    return true;
+  }).sort((a,b)=>(String(a.due_date||'9999')).localeCompare(String(b.due_date||'9999')));
+}
+async function _pmAllTasks(view){
+  _pm.view='alltasks'; if(view) _at.view=view;
+  const root=pmRoot(); if(!root) return;
+  const r=await fetch(`${API_BASE}?action=load_filters&t=${Date.now()}`).then(x=>x.json()).catch(()=>null); _at.saved=(r&&r.filters)||[];
+  atRender();
+}
+function atSet(k,v){_at.f[k]=v;atRender();}
+function atRender(){
+  const root=pmRoot(); if(!root) return;
+  const f=_at.f, sel="background:var(--bg);color:var(--dark);border:1px solid var(--border);border-radius:6px;padding:.3rem .45rem;font-size:.78rem";
+  const people=(EMPS||[]).filter(e=>e.active!==false);
+  const clients=[...new Set(_pm.projects.map(p=>p.client_name).filter(Boolean))].sort();
+  const vb=(k,l)=>`<button class="btn ${_at.view===k?'btn-primary':'btn-outline'}" style="font-size:.76rem;padding:.3rem .75rem" onclick="_at.view='${k}';atRender()">${l}</button>`;
+  let h=`<div class="dash-top"><div><h2>All tasks</h2><p>Across every project you can see</p></div><div style="display:flex;gap:.4rem">${vb('table','☰ Table')}${vb('calendar','📅 Calendar')}${vb('timeline','📊 Timeline')}</div></div>
+  <div style="display:flex;gap:.4rem;flex-wrap:wrap;align-items:center;margin-bottom:.8rem">
+    <select style="${sel}" onchange="atSet('who',this.value)"><option value="all"${f.who==='all'?' selected':''}>Everyone</option><option value="me"${f.who==='me'?' selected':''}>Assigned to me</option><option value="none"${f.who==='none'?' selected':''}>Unassigned</option>${people.map(e=>`<option value="${e.id}"${f.who===e.id?' selected':''}>${escHtml(e.name)}</option>`).join('')}</select>
+    <select style="${sel}" onchange="atSet('client',this.value)"><option value="">All clients</option>${clients.map(c=>`<option${f.client===c?' selected':''}>${escHtml(c)}</option>`).join('')}</select>
+    <select style="${sel};max-width:180px" onchange="atSet('project',this.value)"><option value="">All projects</option>${_pm.projects.map(p=>`<option value="${p.id}"${String(f.project)===String(p.id)?' selected':''}>${escHtml(p.name)}</option>`).join('')}</select>
+    <select style="${sel}" onchange="atSet('stage',this.value)"><option value="open"${f.stage==='open'?' selected':''}>Open</option><option value="done"${f.stage==='done'?' selected':''}>Done</option><option value="all"${f.stage==='all'?' selected':''}>Open + done</option></select>
+    <select style="${sel}" onchange="atSet('due',this.value)"><option value="any"${f.due==='any'?' selected':''}>Any due date</option><option value="overdue"${f.due==='overdue'?' selected':''}>Overdue</option><option value="week"${f.due==='week'?' selected':''}>Due this week</option><option value="next7"${f.due==='next7'?' selected':''}>Due next 7 days</option><option value="none"${f.due==='none'?' selected':''}>No due date</option></select>
+    <input placeholder="Search…" value="${escHtml(f.q)}" style="${sel};width:140px" onchange="atSet('q',this.value)">
+    <span style="flex:1"></span>
+    <select style="${sel}" onchange="if(this.value)atLoadSaved(this.value)"><option value="">★ Saved filters</option>${_at.saved.map(x=>`<option value="${x.id}">${escHtml(x.name)}</option>`).join('')}</select>
+    <button class="btn btn-outline" style="font-size:.74rem;padding:.28rem .6rem" onclick="atSaveFilter()">☆ Save filter</button>
+    ${_at.saved.length?`<button class="btn btn-outline" style="font-size:.74rem;padding:.28rem .6rem" onclick="atDeleteSaved()" title="Delete a saved filter">✕</button>`:''}
+  </div>`;
+  const list=atFiltered();
+  if(_at.view==='calendar') h+=atCalendar(list);
+  else if(_at.view==='timeline') h+=atTimeline(list);
+  else h+=atTable(list);
+  root.innerHTML=h;
+}
+function atTable(list){
+  if(!list.length) return `<div style="padding:2rem;text-align:center;color:var(--mid)">No tasks match.</div>`;
+  const canAssign=["admin","hr","manager"].includes(cur.role);
+  const people=(EMPS||[]).filter(e=>e.active!==false);
+  const c="background:transparent;color:var(--dark);border:1px solid transparent;border-radius:5px;padding:.2rem .3rem;font-size:.78rem;width:100%;box-sizing:border-box";
+  const today=new Date().toLocaleDateString('en-CA');
+  const rows=list.slice(0,500).map(t=>{
+    const p=_pm.projects.find(x=>x.id===parseInt(t.project_id))||{};
+    const due=t.due_date?String(t.due_date).slice(0,10):'', st=t.start_date?String(t.start_date).slice(0,10):'';
+    const over=due&&due<today&&t.stage!=='done';
+    return `<tr>
+      <td style="min-width:200px"><input value="${escHtml(t.title)}" style="${c};font-weight:600" onfocus="this.style.borderColor='var(--border)'" onblur="this.style.borderColor='transparent'" onchange="atUpd(${t.id},{title:this.value})">${t.recur?'<span title="Repeats" style="font-size:.7rem;color:var(--mid)"> ↻</span>':''}</td>
+      <td style="font-size:.76rem;color:var(--mid);white-space:nowrap"><a href="#" onclick="event.preventDefault();_pmProjectBoard(${p.id||0})" style="color:inherit">${escHtml(p.name||'')}</a>${p.client_name?'<br>'+escHtml(p.client_name):''}</td>
+      <td>${canAssign?`<select style="${c}" onchange="atUpd(${t.id},{assigned_to:this.value,assigned_name:this.options[this.selectedIndex].text})"><option value="">Unassigned</option>${people.map(e=>{const id=String(e.id).replace(/^e/,'');return `<option value="${id}"${String(t.assigned_to||'')===id?' selected':''}>${escHtml(e.name)}</option>`;}).join('')}</select>`:escHtml(t.assigned_name||'Unassigned')}</td>
+      <td><select style="${c}" onchange="atUpd(${t.id},{stage:this.value})">${STAGES.map(s=>`<option value="${s.key}"${t.stage===s.key?' selected':''}>${s.label}</option>`).join('')}</select></td>
+      <td><select style="${c}" onchange="atUpd(${t.id},{priority:this.value})">${['high','medium','low'].map(k=>`<option value="${k}"${t.priority===k?' selected':''}>${k[0].toUpperCase()+k.slice(1)}</option>`).join('')}</select></td>
+      <td><input type="date" value="${st}" style="${c}" onchange="atUpd(${t.id},{start_date:this.value})"></td>
+      <td><input type="date" value="${due}" style="${c};${over?'color:#ef4444;font-weight:600':''}" onchange="atUpd(${t.id},{due_date:this.value})"></td>
+      <td><input type="number" min="0" step="0.5" value="${t.estimated_hours||''}" style="${c};width:64px" onchange="atUpd(${t.id},{estimated_hours:this.value})"></td>
+      <td style="font-size:.76rem;white-space:nowrap;color:var(--mid)">${pmFmtH(pmTaskLogged(t))}h</td>
+      <td><button class="btn btn-outline" style="font-size:.7rem;padding:.15rem .45rem" onclick="_pmOpenTask(${t.id})">Open</button></td></tr>`;
+  }).join('');
+  return `<div class="billing-tbl" style="overflow-x:auto"><table><thead><tr><th>Task</th><th>Project</th><th>Assigned</th><th>Stage</th><th>Priority</th><th>Start</th><th>Due</th><th>Est.</th><th>Logged</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>
+    <div style="font-size:.74rem;color:var(--mid);margin-top:.4rem">${list.length} task${list.length===1?'':'s'}. Changes save as you make them.</div>`;
+}
+async function atUpd(id,fields){
+  const t=(_pm.tasks||[]).find(x=>x.id===id); if(!t) return;
+  const q=new URLSearchParams({action:'update_task',id,actor_id:myDbId(),actor_name:cur.name,...fields});
+  const r=await fetch(API_BASE+'?'+q).then(x=>x.json()).catch(()=>null);
+  if(!r||!r.success){showToast((r&&r.error)||"Couldn't save that.");atRender();return;}
+  Object.assign(t,fields);
+  if(r.next_task){showToast("Done. It repeats, so the next one was made.");const tr=await fetch(`api.php?action=load_tasks&t=${Date.now()}`).then(x=>x.json()).catch(()=>null);if(tr&&tr.tasks)_pm.tasks=tr.tasks;atRender();}
+  else if(fields.stage||fields.assigned_to!==undefined) atRender();
+}
+function atCalendar(list){
+  const base=_at.month?new Date(_at.month+'-01T12:00:00'):new Date(); base.setDate(1);
+  const y=base.getFullYear(), m=base.getMonth(); const label=base.toLocaleDateString('en-US',{month:'long',year:'numeric'});
+  const first=(new Date(y,m,1).getDay()+6)%7, days=new Date(y,m+1,0).getDate();
+  const ym=d=>`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}`;
+  const prev=ym(new Date(y,m-1,1)), next=ym(new Date(y,m+1,1)); const today=new Date().toLocaleDateString('en-CA');
+  const byDay={}; list.forEach(t=>{if(t.due_date){const d=String(t.due_date).slice(0,10);(byDay[d]=byDay[d]||[]).push(t);}});
+  let cells=''; for(let i=0;i<first;i++) cells+=`<div style="background:rgba(0,0,0,.02)"></div>`;
+  for(let d=1;d<=days;d++){const ds=`${y}-${String(m+1).padStart(2,'0')}-${String(d).padStart(2,'0')}`; const ts=byDay[ds]||[];
+    cells+=`<div style="min-height:86px;border:1px solid var(--border);padding:.25rem;${ds===today?'background:rgba(3,173,143,.08)':''}"><div style="font-size:.7rem;color:var(--mid);font-weight:${ds===today?700:400}">${d}</div>
+      ${ts.slice(0,4).map(t=>`<div onclick="_pmOpenTask(${t.id})" title="${escHtml(t.title)}" style="font-size:.68rem;margin-top:.15rem;padding:.1rem .3rem;border-radius:4px;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;background:${t.stage==='done'?'rgba(16,185,129,.15)':(ds<today?'rgba(239,68,68,.15)':'rgba(3,173,143,.15)')};${t.stage==='done'?'text-decoration:line-through;opacity:.7':''}">${escHtml(t.title)}</div>`).join('')}
+      ${ts.length>4?`<div style="font-size:.66rem;color:var(--mid)">+${ts.length-4} more</div>`:''}</div>`;}
+  const noDue=list.filter(t=>!t.due_date).length;
+  return `<div style="display:flex;align-items:center;gap:.6rem;margin-bottom:.5rem"><button class="btn btn-outline" style="font-size:.76rem;padding:.25rem .6rem" onclick="_at.month='${prev}';atRender()">‹</button><b>${label}</b><button class="btn btn-outline" style="font-size:.76rem;padding:.25rem .6rem" onclick="_at.month='${next}';atRender()">›</button><button class="btn btn-outline" style="font-size:.74rem;padding:.25rem .6rem" onclick="_at.month=null;atRender()">Today</button>${noDue?`<span style="font-size:.74rem;color:var(--mid)">${noDue} task${noDue===1?'':'s'} without a due date not shown</span>`:''}</div>
+    <div style="display:grid;grid-template-columns:repeat(7,1fr);font-size:.7rem;color:var(--mid);text-align:center;margin-bottom:.2rem">${['Mon','Tue','Wed','Thu','Fri','Sat','Sun'].map(x=>`<div>${x}</div>`).join('')}</div>
+    <div style="display:grid;grid-template-columns:repeat(7,1fr)">${cells}</div>`;
+}
+function atTimeline(list){
+  const dated=list.filter(t=>t.start_date||t.due_date);
+  if(!dated.length) return `<div style="padding:2rem;text-align:center;color:var(--mid)">No tasks with dates match. Add start and due dates to see them here.</div>`;
+  const today=new Date().toLocaleDateString('en-CA');
+  const d0=s=>new Date(s+'T12:00:00').getTime(), DAY=86400000;
+  let min=today, max=today;
+  dated.forEach(t=>{const a=String(t.start_date||t.due_date).slice(0,10), b=String(t.due_date||t.start_date).slice(0,10); if(a<min)min=a; if(b>max)max=b;});
+  let span=Math.round((d0(max)-d0(min))/DAY)+1; if(span>120){max=new Date(d0(min)+119*DAY).toLocaleDateString('en-CA');span=120;}
+  const pct=s=>Math.max(0,Math.min(100,(d0(s)-d0(min))/DAY/span*100));
+  const groups={}; dated.forEach(t=>{const p=_pm.projects.find(x=>x.id===parseInt(t.project_id))||{name:'—'};(groups[p.name]=groups[p.name]||[]).push(t);});
+  const ticks=[]; for(let i=0;i<span;i+=Math.max(1,Math.round(span/10))){const d=new Date(d0(min)+i*DAY);ticks.push(`<div style="position:absolute;left:${i/span*100}%;font-size:.62rem;color:var(--mid);transform:translateX(-50%)">${d.getMonth()+1}/${d.getDate()}</div>`);}
+  const todayX=pct(today);
+  const rows=Object.entries(groups).map(([pn,ts])=>`<div style="font-size:.76rem;font-weight:700;margin:.5rem 0 .2rem">${escHtml(pn)}</div>`+ts.map(t=>{
+    const a=String(t.start_date||t.due_date).slice(0,10), b=String(t.due_date||t.start_date).slice(0,10);
+    const l=pct(a), w=Math.max(1.2,pct(b)-l+100/span), over=b<today&&t.stage!=='done';
+    return `<div style="display:flex;align-items:center;gap:.5rem;height:22px"><div style="width:200px;flex-shrink:0;font-size:.74rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="${escHtml(t.title)}">${escHtml(t.title)}</div>
+      <div style="position:relative;flex:1;height:14px;background:rgba(0,0,0,.03);border-radius:3px"><div style="position:absolute;left:${todayX}%;top:-4px;bottom:-4px;width:2px;background:#03AD8F55"></div>
+      <div onclick="_pmOpenTask(${t.id})" title="${escHtml(t.title)} · ${a} → ${b}${t.assigned_name?' · '+escHtml(t.assigned_name):''}" style="position:absolute;left:${l}%;width:${w}%;top:1px;height:12px;border-radius:3px;cursor:pointer;background:${t.stage==='done'?'#10b981':over?'#ef4444':'#03AD8F'};opacity:${t.stage==='done'?.5:.85}"></div></div>
+      <div style="width:90px;flex-shrink:0;font-size:.68rem;color:var(--mid);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escHtml(t.assigned_name||'')}</div></div>`;}).join('')).join('');
+  return `<div style="border:1px solid var(--border);border-radius:10px;padding:.6rem .8rem;overflow-x:auto"><div style="display:flex;gap:.5rem"><div style="width:200px;flex-shrink:0"></div><div style="position:relative;flex:1;height:14px">${ticks.join('')}</div><div style="width:90px"></div></div>${rows}</div>
+    <div style="font-size:.72rem;color:var(--mid);margin-top:.4rem">Bars run from start to due date (one day if only one is set). Red = overdue, faded green = done. The line is today.${list.length>dated.length?` ${list.length-dated.length} task${list.length-dated.length===1?'':'s'} without dates not shown.`:''}</div>`;
+}
+async function atSaveFilter(){
+  const name=prompt("Name this filter (e.g. \"Overdue for Acme\"):",""); if(!name) return;
+  const r=await api({action:"save_filter",name,filters:{..._at.f,view:_at.view}});
+  if(r.ok){showToast("Filter saved.");_pmAllTasks();}else showToast(r.error||"Couldn't save it.");
+}
+function atLoadSaved(id){const x=_at.saved.find(s=>String(s.id)===String(id)); if(!x) return; const f=JSON.parse(x.filters||"{}"); if(f.view){_at.view=f.view;delete f.view;} _at.f={..._at.f,...f}; atRender();}
+async function atDeleteSaved(){
+  const names=_at.saved.map(x=>x.name).join(", "); const name=prompt(`Delete which saved filter? (${names})`,""); if(!name) return;
+  const x=_at.saved.find(s=>s.name.toLowerCase()===name.toLowerCase().trim()); if(!x){showToast("No filter with that name.");return;}
+  await api({action:"delete_filter",id:x.id}); _pmAllTasks();
+}
+
 // ── TIME OFF (everyone requests; Managers/HR/Admin approve in Workload) ──
 function _modal(id,html,width){
   let m=document.getElementById(id);
@@ -4879,9 +5137,12 @@ function _pmProjectsView(clientFilter){
     <div style="display:flex;gap:.5rem;flex-wrap:wrap;justify-content:flex-end;align-items:center">
       ${clientFilterHtml}
       <button class="btn btn-outline" style="font-size:.8rem;padding:.4rem .9rem" onclick="openMeetModal({})">📹 Meet now</button>
-      ${canManage?`<button class="btn btn-primary" onclick="_pmAddProjectModal()">+ New Project</button>`:''}
+      <button class="btn btn-outline" style="font-size:.8rem;padding:.4rem .9rem" onclick="openTrash()" title="Deleted projects and tasks (30 days)">🗑 Trash</button>
+      <button class="btn btn-outline" style="font-size:.8rem;padding:.4rem .9rem" onclick="openTemplates()">📋 From template</button>
+      <button class="btn btn-primary" onclick="_pmAddProjectModal()">+ New Project</button>
     </div>
-  </div>`;
+  </div>
+  ${!canManage?`<div style="font-size:.76rem;color:var(--mid);margin:-.3rem 0 .7rem">Projects you start are sent to a manager to confirm the billing type and estimate. You can add tasks and log time right away.</div>`:''}`;
 
   if(!visibleProjects.length){
     h+=`<div style="padding:3rem;text-align:center;color:var(--mid)">No projects${_pm.clientFilter?' for this client':' yet'}.</div>`;
@@ -4909,13 +5170,12 @@ function _pmProjectsView(clientFilter){
         </div>
         <div style="display:flex;gap:.5rem;align-items:center;flex-wrap:wrap">
           <span class="btype-tag bt-${p.billing_type||'billable'}">${billingLabel}</span>
+          ${String(p.needs_review)==='1'?`<span style="font-size:.66rem;font-weight:700;color:#b45309;background:#fef3c7;border-radius:4px;padding:.05rem .35rem" title="Started by a team member: a manager needs to confirm the billing type and estimate">Needs review</span>`:''}
           ${p.start_date?`<span style="font-size:.72rem;color:var(--mid)">Starts ${String(p.start_date).slice(0,10)}</span>`:''}
           ${p.due_date?`<span style="font-size:.72rem;color:${overdue?'#f87171':'var(--mid)'}">Due ${p.due_date}</span>`:''}
           ${p.estimated_hours?`<span style="font-size:.72rem;color:var(--teal)">~${parseFloat(p.estimated_hours).toFixed(1)}h est.</span>`:`<button onclick="event.stopPropagation();_pmSetEstHours(${p.id})" style="font-size:.68rem;color:var(--mid);background:none;border:1px dashed var(--border);border-radius:4px;padding:.1rem .4rem;cursor:pointer">+ Est. Hours</button>`}
-          ${canManage?`<button onclick="event.stopPropagation();_pmEditProjectModal(${p.id})" style="margin-left:auto;font-size:.65rem;color:var(--teal);background:none;border:1px solid var(--teal);border-radius:4px;padding:.1rem .45rem;cursor:pointer" title="Edit project details">&#9998; Edit</button>`:''}
-          ${canManage?`<button onclick="event.stopPropagation();_pmArchiveProject(${p.id})" style="font-size:.65rem;color:#f87171;background:none;border:1px solid #f87171;border-radius:4px;padding:.1rem .4rem;cursor:pointer;opacity:.6" title="Archive project (hide it)">Archive</button>`:''}
+          ${canManage?`<span style="margin-left:auto"></span>${String(p.needs_review)==='1'?`<button onclick="event.stopPropagation();_pmEditProjectModal(${p.id})" style="font-size:.66rem;color:#fff;background:#b45309;border:none;border-radius:4px;padding:.12rem .45rem;cursor:pointer">Confirm</button>`:''}<button onclick="event.stopPropagation();pmCardMenu(event,${p.id})" style="font-size:.85rem;line-height:1;color:var(--mid);background:none;border:1px solid var(--border);border-radius:4px;padding:.05rem .45rem;cursor:pointer" title="More">⋯</button>`:''}
           ${pmTeamIds(p).length?`<span style="font-size:.7rem;color:var(--mid)" title="${escHtml(p.member_names||'')}">&#128101; ${pmTeamIds(p).length}</span>`:''}
-          ${canManage?`<button onclick="event.stopPropagation();_pmDeleteProject(${p.id})" style="font-size:.65rem;color:#fff;background:#ef4444;border:1px solid #ef4444;border-radius:4px;padding:.1rem .45rem;cursor:pointer" title="Delete project permanently">Delete</button>`:''}
         </div>
       </div>`;
     });
@@ -5257,9 +5517,10 @@ function _pmShowTaskPanel(task){
           <input id="pm-edit-est-hours" type="number" min="0" step="0.5" value="${task.estimated_hours||''}" placeholder="e.g. 4" class="pm-inp" style="margin:0;font-size:.8rem;padding:.35rem .5rem">
         </div>
         <div>
-          <label style="font-size:.7rem;color:var(--mid);display:block;margin-bottom:.2rem" title="Hours not logged through Log Time / timesheets">Extra Hours (not on timesheets)</label>
-          <input id="pm-edit-logged-hours" type="number" min="0" step="0.25" value="${task.logged_hours||''}" placeholder="e.g. 2.5" class="pm-inp" style="margin:0;font-size:.8rem;padding:.35rem .5rem">
+          <label style="font-size:.7rem;color:var(--mid);display:block;margin-bottom:.2rem">Repeats</label>
+          <select id="pm-edit-recur" class="pm-inp" style="margin:0;font-size:.8rem;padding:.35rem .5rem" title="When it's done, the next one is made with dates moved ahead">${RECUR_OPTS.map(([k,l])=>`<option value="${k}"${(task.recur||'')===k?' selected':''}>${l}</option>`).join('')}</select>
         </div>
+        ${parseFloat(task.logged_hours)>0?`<div style="font-size:.7rem;color:var(--mid);align-self:end" title="Entered before extra hours moved onto timesheets">Earlier extra hours: ${pmFmtH(parseFloat(task.logged_hours))}h<br>Log new time with <b>Log time</b> below.</div>`:''}
         <div style="display:flex;align-items:flex-end">
           <button class="btn btn-primary" style="font-size:.78rem;padding:.35rem .8rem;width:100%" onclick="_pmSaveTaskEdits(${task.id})">Save</button>
         </div>
@@ -5301,7 +5562,7 @@ function _pmShowTaskPanel(task){
     <div style="padding:.75rem 1.25rem;border-bottom:1px solid var(--border)">
       <div style="font-size:.75rem;font-weight:600;color:var(--mid);text-transform:uppercase;letter-spacing:.05em;margin-bottom:.6rem">Activity & Comments</div>
       <div style="display:flex;gap:.5rem;margin-bottom:.75rem">
-        <input id="pm-comment-input" type="text" placeholder="Add a comment…" style="flex:1;min-width:0;background:var(--hover);border:1px solid var(--border);border-radius:8px;padding:.5rem .75rem;color:var(--dark);font-size:.85rem"
+        <input id="pm-comment-input" type="text" placeholder="Add a comment… type @ to mention someone" oninput="mentionSuggest(this)" autocomplete="off" style="flex:1;min-width:0;background:var(--hover);border:1px solid var(--border);border-radius:8px;padding:.5rem .75rem;color:var(--dark);font-size:.85rem"
           onkeydown="if(event.key==='Enter')_pmSubmitComment(${task.id})">
         <button class="btn btn-primary" style="font-size:.82rem;padding:.45rem .9rem" onclick="_pmSubmitComment(${task.id})">Save</button>
       </div>
@@ -5344,13 +5605,14 @@ async function _pmSaveTaskEdits(taskId){
   const estHours=estHEl?estHEl.value:'';
   const logHours=logHEl?logHEl.value:'';
   const billing=(document.getElementById('pm-edit-billing')||{}).value||'';
+  const recur=(document.getElementById('pm-edit-recur')||{}).value||'';
   try{
-    const p=new URLSearchParams({action:'update_task',id:taskId,assigned_to:assignId,assigned_name:assignName,priority,due_date:due,start_date:start,estimated_hours:estHours,logged_hours:logHours,billing_type:billing,actor_id:myDbId(),actor_name:cur.name});
+    const p=new URLSearchParams({action:'update_task',id:taskId,recur,assigned_to:assignId,assigned_name:assignName,priority,due_date:due,start_date:start,estimated_hours:estHours,logged_hours:logHours,billing_type:billing,actor_id:myDbId(),actor_name:cur.name});
     const r=await fetch(API_BASE+'?'+p).then(x=>x.json());
     if(!r.success)throw new Error(r.error||'Unknown error');
     // Update local state
     const t=_pm.tasks.find(t=>t.id===taskId);
-    if(t){t.assigned_to=assignId;t.assigned_name=assignName;t.priority=priority;t.due_date=due;t.start_date=start||null;t.estimated_hours=estHours||null;t.logged_hours=logHours||null;if(billing)t.billing_type=billing;}
+    if(t){t.assigned_to=assignId;t.assigned_name=assignName;t.priority=priority;t.due_date=due;t.start_date=start||null;t.recur=recur||null;t.estimated_hours=estHours||null;t.logged_hours=logHours||null;if(billing)t.billing_type=billing;}
     // Close panel and re-render
     const panel=document.getElementById('pm-task-panel');
     if(panel)panel.remove();
@@ -5398,7 +5660,7 @@ function _pmRenderComments(comments){
         <span class="pm-cmt-who" style="font-weight:600;font-size:.8rem">${escHtml(c.user_name||'')}</span>
         <span class="pm-cmt-time" style="font-size:.72rem;opacity:.55">${c.created_at?.slice(5,16)||''}</span>
       </div>
-      <div class="pm-cmt-text" style="font-size:.84rem">${escHtml(c.comment)}</div>
+      <div class="pm-cmt-text" style="font-size:.84rem">${mentionHtml(c.comment)}</div>
     </div>`).join('');
 }
 
@@ -5488,7 +5750,7 @@ async function _pmDoMove(newStage){
   const panel=document.getElementById('pm-task-panel');
   if(panel)panel.remove();
   try{
-    const mp=new URLSearchParams({action:'update_task',id:taskId,stage:newStage,actor_id:myDbId(),actor_name:cur.name});
+    const mp=new URLSearchParams({action:'update_task',id:taskId,stage:newStage,actor_id:myDbId(),actor_name:cur.name});_pm._lastStage=newStage;
     await fetch(API_BASE+'?'+mp).then(x=>x.json());
     // Update local state
     const t=_pm.tasks.find(t=>t.id===taskId);
@@ -5757,14 +6019,14 @@ async function _pmDeleteProject(projectId){
   const tasks=parseInt(p.task_count||0);
   const msg=`Permanently delete "${p.name||'this project'}"${p.client_name?" ("+p.client_name+")":" (no client)"}?\n\n`+
     (tasks?`- Its ${tasks} task${tasks===1?'':'s'} (and their comments) will be deleted.\n`:'')+
-    `- Timesheet hours are kept. Lines tagged to this project become general hours for ${p.client_name||'the client'}.\n\nThis can't be undone. To just hide it, use Archive instead.`;
-  if(!(await uiConfirm(msg,{title:"Delete project",ok:"Delete project",danger:true}))) return;
+    `- Timesheet hours are kept.\n\nIt goes to the Trash, where it can be restored for 30 days. To just hide it, use Archive instead.`;
+  if(!(await uiConfirm(msg.replace("Permanently delete","Delete"),{title:"Delete project",ok:"Delete project",danger:true}))) return;
   try{
     const r=await fetch(`${API_BASE}?action=delete_project&id=${projectId}&actor_id=${encodeURIComponent(myDbId())}`).then(x=>x.json());
     if(!r.success) throw new Error(r.error||'Failed');
     _pm.projects=_pm.projects.filter(x=>x.id!==projectId);
     PROJECTS=PROJECTS.filter(x=>x.id!==projectId);
-    showToast('Project deleted.');
+    showToast('Project moved to the Trash. Restore it from 🗑 Trash within 30 days.');
     _pmProjectsView();
   }catch(e){alert('Error: '+e.message);}
 }
@@ -5814,6 +6076,7 @@ async function _pmSaveProject(){
     const r=await fetch(API_BASE+'?'+p).then(x=>x.json());
     if(!r.success)throw new Error(r.error||'Unknown error');
     if(r.client_team_saved){const c=CLIENTS.find(c=>String(c.id)===String(clientId));if(c)c.default_team=teamIds;showToast('Project created. That team is now saved for this client.');}
+    else if(!["admin","hr","manager"].includes(cur.role)) showToast('Project created. A manager will confirm its billing type and estimate.');
     document.getElementById('pm-proj-modal').style.display='none';
     await renderProjects();
   }catch(e){alert('Error: '+e.message);}
@@ -5853,6 +6116,8 @@ function _pmTaskModalHTML(){
       <input id="pm-task-due" type="date" class="pm-inp"></div></div>
       <label class="pm-lbl">Est. Hours <span style="color:var(--mid);font-weight:400">(optional)</span></label>
       <input id="pm-task-est-hours" type="number" min="0" step="0.5" placeholder="e.g. 4" class="pm-inp">
+      <label class="pm-lbl">Repeats</label>
+      <select id="pm-task-recur" class="pm-inp">${RECUR_OPTS.map(([k,l])=>`<option value="${k}">${l}</option>`).join('')}</select>
       <div style="display:flex;gap:.6rem;justify-content:flex-end;margin-top:.5rem">
         <button class="btn btn-outline" onclick="document.getElementById('pm-task-modal').style.display='none'">Cancel</button>
         <button class="btn btn-primary" onclick="_pmSaveTask()">Add Task</button>
@@ -5903,7 +6168,7 @@ async function _pmSaveTask(){
   if(!title){alert('Task title is required.');return;}
   try{
     const billing=(document.getElementById('pm-task-billing')||{}).value||'';
-    const p=new URLSearchParams({action:'add_task',project_id:projId,title,description:desc||'',assigned_to:assignId||'',assigned_name:assignName||'',priority,stage,due_date:due||'',start_date:start||'',estimated_hours:estHours,billing_type:billing,created_by:cur.db_id||parseInt((cur.id||'').replace(/^e/,''))||0,actor_name:cur.name});
+    const p=new URLSearchParams({action:'add_task',project_id:projId,title,description:desc||'',assigned_to:assignId||'',assigned_name:assignName||'',priority,stage,due_date:due||'',start_date:start||'',recur:(document.getElementById('pm-task-recur')||{}).value||'',estimated_hours:estHours,billing_type:billing,created_by:cur.db_id||parseInt((cur.id||'').replace(/^e/,''))||0,actor_name:cur.name});
     const r=await fetch(API_BASE+'?'+p).then(x=>x.json());
     if(!r.success)throw new Error(r.error||'Unknown error');
     // Add new task to local cache so board re-renders immediately
@@ -5924,11 +6189,12 @@ async function _pmSaveTask(){
 }
 
 async function _pmDeleteTask(taskId){
-  if(!(await uiConfirm('Delete this task? This cannot be undone.',{title:"Delete task",ok:"Delete",danger:true})))return;
+  if(!(await uiConfirm('Delete this task? It goes to the Trash, where it can be restored for 30 days.',{title:"Delete task",ok:"Delete",danger:true})))return;
   try{
     const r=await fetch(API_BASE+'?'+new URLSearchParams({action:'delete_task',task_id:taskId})).then(x=>x.json());
     if(!r.success)throw new Error(r.error||'Unknown error');
     _pm.tasks=_pm.tasks.filter(t=>t.id!==taskId);
+    showToast('Task moved to the Trash.');
     if(_pm.view==='board'&&_pm.activeProject) _pmProjectBoard(_pm.activeProject.id);
     else if(_pm.view==='detail'&&_pm.activeProject) await _pmProjectDetail(_pm.activeProject.id);
     else if(_pm.view==='mytasks') _pmMyTasks();
